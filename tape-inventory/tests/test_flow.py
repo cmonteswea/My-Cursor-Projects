@@ -28,6 +28,7 @@ def use_temp_db():
         server.CONN.close()
     server.CONN = server.connect()
     server.lookup_release = lambda artist, title: None
+    server.read_legend_photos = lambda photos: {}
     return folder
 
 
@@ -162,18 +163,75 @@ def test_threshold_can_clear_and_question_cannot():
 
 def test_file_number_is_entered_not_issued():
     use_temp_db()
-    try:
-        server.create_asset(payload(file_number="  "))
-    except ValueError as exc:
-        assert "file number" in str(exc).lower()
-    else:
-        raise AssertionError("a blank file number should be refused")
+    blank = server.create_asset(payload(file_number="  ", title="Blank"))
+    assert blank["file_number"] == ""
+    assert blank["issued_barcode"] == "1"
     first = server.create_asset(payload(file_number="FN-9"))
     second = server.create_asset(payload(file_number="FN-9", title="Second"))
     assert first["file_number"] == "FN-9"
     assert second["file_number"] == "FN-9"
-    assert first["issued_barcode"] == "1"
-    assert second["issued_barcode"] == "2"
+    assert first["issued_barcode"] == "2"
+    assert second["issued_barcode"] == "3"
+
+
+def test_legend_read_keeps_spine_out_of_file_number():
+    use_temp_db()
+    server.read_legend_photos = lambda photos: {
+        "artist": "MADONNA",
+        "title": "HolluHOOD",
+        "studio": "Westlake Audio",
+        "format": "GP9",
+        "comments": "",
+        "recordings": [{"title": "FINALMxReea", "isrc": "", "comments": ""}],
+        "legacy_file_numbers": ["P14578"],
+        "legacy_barcodes": ["012345678905"],
+    }
+    asset = server.create_asset(
+        payload(
+            file_number="",
+            artist="",
+            title="",
+            comments="",
+            legacy_file_numbers=[],
+            legacy_barcodes=[],
+            recordings=[],
+        )
+    )
+    assert asset["file_number"] == ""
+    assert asset["artist"] == "MADONNA"
+    assert asset["title"] == "HolluHOOD"
+    assert asset["sheet_comments"] == "P14578"
+    assert asset["sheet_barcode"] == "012345678905"
+    assert asset["issued_barcode"] not in asset["legacy_barcodes"]
+    assert "P14578" not in asset["file_number"]
+
+
+def test_ocr_fields_do_not_invent_a_file_number():
+    from legend_read import fields_from_ocr
+
+    items = [
+        {"text": "Westlake Audio", "x": 80, "y": 40, "score": 0.9},
+        {"text": "ArtieMADONNA", "x": 80, "y": 80, "score": 0.8},
+        {"text": "0IPS", "x": 20, "y": 80, "score": 0.6},
+        {"text": "15IPS", "x": 60, "y": 82, "score": 0.6},
+        {"text": "ProducerNIRINAIS", "x": 80, "y": 110, "score": 0.8},
+        {"text": "EngnMAeKSPkeStNf", "x": 80, "y": 140, "score": 0.7},
+        {"text": "HolluHOOD", "x": 80, "y": 200, "score": 0.8},
+        {"text": "FINALMxReea", "x": 80, "y": 230, "score": 0.7},
+        {"text": "GP9", "x": 80, "y": 360, "score": 0.9},
+        {"text": "P14S78", "x": 8, "y": 20, "score": 0.5},
+    ]
+    result = fields_from_ocr(items, ["P14578", "P14S78"], ["012345678905"], 600, 560)
+    assert result["legacy_file_numbers"] == ["P14578"]
+    assert result.get("file_number", "") == ""
+    assert result["artist"] == "MADONNA"
+    assert result["title"] == "HolluHOOD"
+    assert result["producer"] == "NIRINAIS"
+    assert result["engineer"] == "MAeKSPkeStNf"
+    assert result["format"] == "GP9"
+    assert result["speed"] == ""
+    assert result["legacy_barcodes"] == ["012345678905"]
+    assert [item["title"] for item in result["recordings"]] == ["FINALMxReea"]
 
 
 def test_issued_barcodes_are_unique_under_threads():
@@ -316,6 +374,8 @@ if __name__ == "__main__":
     test_correction_and_queue_hold()
     test_threshold_can_clear_and_question_cannot()
     test_file_number_is_entered_not_issued()
+    test_legend_read_keeps_spine_out_of_file_number()
+    test_ocr_fields_do_not_invent_a_file_number()
     test_issued_barcodes_are_unique_under_threads()
     test_prefix_and_starts_before_first_issue()
     test_suggestions_stay_beside_the_legend_until_accepted()

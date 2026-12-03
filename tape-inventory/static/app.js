@@ -37,7 +37,7 @@ function capture() {
   app.innerHTML = `
     <section class="card">
       <h2>Photograph an asset</h2>
-      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. Enter the file number for this asset. The app does not assign the next integer. A barcode already on the asset is what the T row puts in ASSET_BARCODE. Other file numbers already on the asset go in COMMENTS. Settings can still set the barcode letters and the first number. That issued barcode stays on the asset and is left off the sheet.</p>
+      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. Attaching a photo reads the legend before a file number is required. The read does not invent a file number. A spine number such as P14578 is a file number already on the asset and goes in COMMENTS. A barcode already on the asset is what the T row puts in ASSET_BARCODE. Settings can still set the barcode letters and the first number. That issued barcode stays on the asset and is left off the sheet.</p>
       <form id="capture">
         <div id="shots"></div>
         <p><button type="button" id="add-shot">Add another photo</button></p>
@@ -83,9 +83,10 @@ function capture() {
         </div>
         <label>Comments from the legend <textarea name="comments"></textarea></label>
         <label>File number
-          <input name="file_number" required>
+          <input name="file_number" placeholder="Leave blank until you have one">
         </label>
-        <p class="meta">This is the FILE_NUMBER for this asset. Type it. It is not the next number in a series.</p>
+        <p class="meta">This is the FILE_NUMBER for this asset. Type it when you have it. The app does not invent one, and a spine number is not this field.</p>
+        <p id="read-status" class="meta"></p>
         <h3>Already on the asset</h3>
         <p class="meta">Barcodes here are written to ASSET_BARCODE. File numbers here are written to COMMENTS, after any legend comment.</p>
         <div id="legacy-files"></div>
@@ -114,6 +115,7 @@ function capture() {
         <select class="role">${ROLES.map((item) => `<option ${item === role ? "selected" : ""}>${item}</option>`).join("")}</select>
       </label>
       <label>Photo <input class="file" type="file" accept="image/*" capture="environment"></label>`;
+    block.querySelector(".file").addEventListener("change", () => readAttachedPhoto(block));
     shots.appendChild(block);
   };
   addShot("overview");
@@ -197,6 +199,75 @@ function capture() {
 
 function field(label, name) {
   return `<label>${label}<input name="${name}"></label>`;
+}
+
+const READ_FIELDS = [
+  "title", "artist", "rel_rec_date", "duration", "speed", "channel", "format", "label",
+  "studio", "producer", "engineer", "content_type_code", "upc", "isrc", "location",
+  "repertoire_id", "filename", "box_barcode", "comments",
+];
+
+function fillFromRead(read) {
+  for (const name of READ_FIELDS) {
+    const input = document.querySelector(`#capture [name=${name}]`);
+    const value = (read[name] || "").trim();
+    if (!input || !value) continue;
+    if (input.value && input.dataset.fromRead !== "1") continue;
+    input.value = value;
+    input.dataset.fromRead = "1";
+  }
+  const fileNumber = document.querySelector("#capture [name=file_number]");
+  if (fileNumber && fileNumber.dataset.fromRead === "1") fileNumber.value = "";
+  for (const value of read.legacy_file_numbers || []) addLegacyValue("#legacy-files", value);
+  for (const value of read.legacy_barcodes || []) addLegacyValue("#legacy-codes", value);
+  for (const recording of read.recordings || []) addRecording(recording);
+}
+
+function addLegacyValue(target, value) {
+  const existing = [...document.querySelectorAll(`${target} .legacy`)].map((node) => node.value.trim());
+  if (!value || existing.includes(value)) return;
+  const input = document.createElement("input");
+  input.placeholder = target.includes("file") ? "File number already on the asset" : "Barcode already on the asset";
+  input.className = "legacy";
+  input.value = value;
+  input.dataset.fromRead = "1";
+  document.querySelector(target).appendChild(input);
+}
+
+function addRecording(recording) {
+  const title = (recording.title || "").trim();
+  if (!title) return;
+  const already = [...document.querySelectorAll(".recording [name=rec_title]")].some((node) => node.value.trim() === title);
+  if (already) return;
+  const block = document.createElement("div");
+  block.className = "grid recording";
+  block.innerHTML = `${field("Recording title", "rec_title")}${field("Recording ISRC", "rec_isrc")}${field("Recording note", "rec_comments")}`;
+  block.querySelector("[name=rec_title]").value = title;
+  block.querySelector("[name=rec_isrc]").value = recording.isrc || "";
+  block.querySelector("[name=rec_comments]").value = recording.comments || "";
+  document.querySelector("#recordings").appendChild(block);
+}
+
+async function readAttachedPhoto(block) {
+  const file = block.querySelector(".file").files[0];
+  const status = document.querySelector("#read-status");
+  if (!file) return;
+  status.textContent = "Reading the photo…";
+  try {
+    const photo = await fileToPayload(file, block.querySelector(".role").value);
+    const read = await api("/api/read", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photo }),
+    });
+    fillFromRead(read);
+    const unread = (read.unread || []).filter(Boolean);
+    status.textContent = unread.length
+      ? `Read the photo. Still blank: ${unread.join(", ")}.`
+      : "Read the photo.";
+  } catch (err) {
+    status.textContent = err.message;
+  }
 }
 
 async function queue() {

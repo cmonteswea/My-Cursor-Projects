@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Tape inventory web app.
 
-Capture photos, take the file number a person enters, keep barcodes already
-on the asset as ASSET_BARCODE, and export a Master Library Search workbook.
-A new barcode is still issued and stored on the asset. It is not a sheet
-column. Airtable is not used.
+Capture photos, read a legend when a photo is attached, and export a Master
+Library Search workbook. The reader does not invent a file number. A spine
+number is a legacy file number in COMMENTS. A barcode already on the asset
+is ASSET_BARCODE. A new barcode is still issued and stored on the asset. It
+is not a sheet column. Airtable is not used.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.sax.saxutils import escape
+
+import legend_read
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("TAPE_DATA", ROOT / "data"))
@@ -170,6 +173,7 @@ def connect() -> sqlite3.Connection:
           suggestions_json TEXT NOT NULL DEFAULT '[]',
           lookup_source TEXT,
           lookup_url TEXT,
+          legend_read_json TEXT NOT NULL DEFAULT '',
           reviewer TEXT,
           reviewed_at TEXT
         );
@@ -213,6 +217,7 @@ def connect() -> sqlite3.Connection:
         ("suggestions_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("lookup_source", "TEXT"),
         ("lookup_url", "TEXT"),
+        ("legend_read_json", "TEXT NOT NULL DEFAULT ''"),
     ):
         if name not in asset_columns:
             conn.execute(f"ALTER TABLE assets ADD COLUMN {name} {definition}")
@@ -298,6 +303,7 @@ def rebuild_assets(conn: sqlite3.Connection) -> None:
           suggestions_json TEXT NOT NULL DEFAULT '[]',
           lookup_source TEXT,
           lookup_url TEXT,
+          legend_read_json TEXT NOT NULL DEFAULT '',
           reviewer TEXT,
           reviewed_at TEXT
         );
@@ -357,6 +363,11 @@ def asset_dict(row: sqlite3.Row, photos: list[dict] | None = None) -> dict:
     data["known_tracks"] = json.loads(data.get("known_tracks_json") or "[]")
     data["missing_titles"] = json.loads(data.get("missing_titles_json") or "[]")
     data["suggestions"] = json.loads(data.get("suggestions_json") or "[]")
+    raw_read = data.get("legend_read_json") or ""
+    try:
+        data["legend_read"] = json.loads(raw_read) if raw_read else {}
+    except json.JSONDecodeError:
+        data["legend_read"] = {}
     data["matches"] = matches_for(data["id"])
     data["in_question"] = bool(data["in_question"])
     data["illegible"] = bool(data["illegible"])
@@ -456,7 +467,7 @@ def save_photos(conn: sqlite3.Connection, asset_id: str, photos: list[dict]) -> 
             raise ValueError("A photo was empty.")
         counts[role] = counts.get(role, 0) + 1
         ordinal = counts[role]
-        name = f"{role}_{ordinal}.jpg"
+        name = f"{role}_{ordinal}{photo_suffix(blob)}"
         (folder / name).write_bytes(blob)
         conn.execute(
             """
@@ -476,10 +487,66 @@ def format_barcode(prefix: str, number: int) -> str:
 
 
 def given_file_number(payload: dict) -> str:
-    value = str(payload.get("file_number") or "").strip()
-    if not value:
-        raise ValueError("Enter a file number for this asset.")
-    return value
+    return str(payload.get("file_number") or "").strip()
+
+
+def photo_suffix(blob: bytes) -> str:
+    if blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if blob.startswith(b"GIF87a") or blob.startswith(b"GIF89a"):
+        return ".gif"
+    if blob.startswith(b"RIFF") and blob[8:12] == b"WEBP":
+        return ".webp"
+    return ".jpg"
+
+
+def photo_content_type(name: str) -> str:
+    return {
+        ".png": "image/png",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+    }.get(Path(name).suffix.lower(), "image/jpeg")
+
+
+def read_legend_photos(photos: list[dict]) -> dict:
+    return legend_read.read_photos(photos)
+
+
+def apply_legend_read(payload: dict) -> dict:
+    photos = payload.get("photos") or []
+    if not photos:
+        return {}
+    try:
+        read = read_legend_photos(photos) or {}
+    except Exception:
+        return {}
+    if not isinstance(read, dict):
+        return {}
+    for key in (
+        "title",
+        "artist",
+        "rel_rec_date",
+        "duration",
+        "speed",
+        "channel",
+        "format",
+        "label",
+        "studio",
+        "producer",
+        "engineer",
+        "comments",
+    ):
+        if not str(payload.get(key) or "").strip() and str(read.get(key) or "").strip():
+            payload[key] = str(read[key]).strip()
+    if not payload.get("recordings"):
+        payload["recordings"] = read.get("recordings") or []
+    payload["legacy_file_numbers"] = clean_list(
+        list(payload.get("legacy_file_numbers") or []) + list(read.get("legacy_file_numbers") or [])
+    )
+    payload["legacy_barcodes"] = clean_list(
+        list(payload.get("legacy_barcodes") or []) + list(read.get("legacy_barcodes") or [])
+    )
+    return read
 
 
 def t_row_comments(comments: str, legacy_file_numbers: list[str]) -> str:
@@ -898,6 +965,7 @@ def decide_match(match_id: int, action: str) -> dict:
 
 
 def create_asset(payload: dict) -> dict:
+    read = apply_legend_read(payload)
     photos = payload.get("photos") or []
     kind = (payload.get("asset_kind") or "unknown").strip() or "unknown"
     illegible = bool(payload.get("illegible"))
@@ -981,6 +1049,10 @@ def create_asset(payload: dict) -> dict:
             ),
         )
         save_photos(conn, asset_id, photos)
+        conn.execute(
+            "UPDATE assets SET legend_read_json = ? WHERE id = ?",
+            (json.dumps(read), asset_id),
+        )
         maybe_machine_clear(asset_id)
     refresh_release(asset_id)
     return get_asset(asset_id)
@@ -1387,7 +1459,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             payload = self.read_json()
-            if path == "/api/assets":
+            if path == "/api/read":
+                photos = payload.get("photos")
+                if not photos:
+                    photo = payload.get("photo")
+                    photos = [photo] if photo else []
+                self.send_json(read_legend_photos(photos))
+            elif path == "/api/assets":
                 self.send_json(create_asset(payload), 201)
             elif path.endswith("/photos") and path.startswith("/api/assets/"):
                 asset_id = path.split("/")[3]
@@ -1435,7 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
         path = PHOTO_DIR / row["asset_id"] / row["stored_name"]
         body = path.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Type", photo_content_type(row["stored_name"]))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
