@@ -1,0 +1,191 @@
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAkGBxISEhUQEhIVFhUVFRUVFRUVFRUWFxUVFRUYHSggGBolGxUVITEhJSkrLi4uFx8zODMtNygtLisBCgoKDg0OGhAQGy0lHyUtLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLf/AABEIAAEAAQMBIgACEQEDEQH/xAAbAAABBQEBAAAAAAAAAAAAAAADAAIEBQYBB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGf/9k="
+)
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+TEMPLATE = Path("/cursor/stores/bc-8b6f9e21-f126-416d-b80f-5d07baff9e7f/docs/mls-upload-template.xlsx")
+
+
+def use_temp_db():
+    folder = Path(tempfile.mkdtemp())
+    os.environ["TAPE_DATA"] = str(folder)
+    server.DATA = folder
+    server.DB_PATH = folder / "inventory.db"
+    server.PHOTO_DIR = folder / "photos"
+    if server.CONN is not None:
+        server.CONN.close()
+    server.CONN = server.connect()
+    return folder
+
+
+def photo(role, name):
+    return {"role": role, "name": name, "data": base64.b64encode(JPEG).decode()}
+
+
+def payload(**extra):
+    body = {
+        "photos": [photo("overview", "a.jpg"), photo("legend", "b.jpg"), photo("legend", "c.jpg")],
+        "asset_kind": "media_carrier",
+        "title": "Night Take",
+        "artist": "House Band",
+        "legacy_file_numbers": ["OLD-44"],
+        "legacy_barcodes": ["LEG-100", "LEG-100"],
+        "machine_confidence": 0.99,
+    }
+    body.update(extra)
+    return body
+
+
+def sheet_rows(blob: bytes):
+    with zipfile.ZipFile(__import__("io").BytesIO(blob)) as archive:
+        shared = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+        strings = [
+            "".join((node.text or "") for node in item.findall(".//m:t", NS))
+            for item in shared.findall("m:si", NS)
+        ]
+        sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+        name = ET.fromstring(archive.read("xl/workbook.xml")).find("m:sheets/m:sheet", NS).attrib["name"]
+        rows = []
+        for row in sheet.findall("m:sheetData/m:row", NS):
+            values = []
+            for cell in row.findall("m:c", NS):
+                ref = cell.attrib["r"]
+                column = "".join(ch for ch in ref if ch.isalpha())
+                raw = cell.find("m:v", NS)
+                text = "" if raw is None else strings[int(raw.text)]
+                values.append((column, text))
+            rows.append(values)
+        return name, rows
+
+
+def headers_of(rows):
+    return [value for _, value in rows[0]]
+
+
+def test_issue_keep_legacy_and_photos():
+    use_temp_db()
+    first = server.create_asset(payload())
+    second = server.create_asset(payload(title="Second", legacy_file_numbers=["OLD-45"], legacy_barcodes=[]))
+    assert first["file_number"] == 1
+    assert first["asset_barcode"] == "1"
+    assert second["file_number"] == 2
+    assert second["asset_barcode"] == "2"
+    assert first["legacy_file_numbers"] == ["OLD-44"]
+    assert first["legacy_barcodes"] == ["LEG-100"]
+    assert len(first["photos"]) == 3
+    assert [item["role"] for item in first["photos"]].count("legend") == 2
+    again = server.add_photos(first["id"], [photo("barcode", "d.jpg"), photo("legend", "e.jpg")])
+    assert again["file_number"] == 1
+    assert again["asset_barcode"] == "1"
+    assert len(again["photos"]) == 5
+    assert not first["export_ready"]
+
+
+def test_machine_score_cannot_clear_without_threshold():
+    use_temp_db()
+    asset = server.create_asset(payload())
+    assert asset["review_state"] == "pending"
+    assert asset["machine_cleared"] is False
+    rows = server.export_rows()
+    assert rows == []
+
+
+def test_person_clears_one_t_row_with_issued_ids():
+    use_temp_db()
+    asset = server.create_asset(payload(recordings=[{"title": "Side B", "isrc": "", "comments": "live"}]))
+    cleared = server.review_asset(asset["id"], {**payload(), "action": "accept", "reviewer": "Ada"})
+    assert cleared["review_state"] == "accepted"
+    assert cleared["export_ready"] is True
+    rows = server.export_rows()
+    assert [row["TAPE_REC_FLAG"] for row in rows] == ["T", "R"]
+    assert rows[0]["FILE_NUMBER"] == "1"
+    assert rows[0]["ASSET_BARCODE"] == "1"
+    assert rows[0]["TITLE"] == "Night Take"
+    assert rows[1]["TITLE"] == "Side B"
+    assert rows[1]["FILE_NUMBER"] == "1"
+    assert rows[1]["ASSET_BARCODE"] == ""
+    flat = json.dumps(rows)
+    assert "OLD-44" not in flat
+    assert "LEG-100" not in flat
+    blob = server.workbook_bytes(rows)
+    name, sheet = sheet_rows(blob)
+    assert name == "Sheet1"
+    assert headers_of(sheet) == server.HEADERS
+    _, template = sheet_rows(TEMPLATE.read_bytes())
+    assert headers_of(template) == headers_of(sheet)
+    assert len(headers_of(sheet)) == 37
+
+
+def test_correction_and_queue_hold():
+    use_temp_db()
+    asset = server.create_asset(payload(title="Typed", asset_kind="unknown"))
+    held = server.review_asset(asset["id"], {**payload(), "action": "accept", "title": "Handwritten", "asset_kind": "unknown"})
+    assert held["review_state"] == "pending"
+    assert server.export_rows() == []
+    fixed = server.review_asset(asset["id"], {**payload(), "action": "correct", "title": "Handwritten", "asset_kind": "media_carrier"})
+    assert fixed["review_state"] == "corrected"
+    assert fixed["title"] == "Handwritten"
+    assert server.export_rows()[0]["TITLE"] == "Handwritten"
+
+
+def test_threshold_can_clear_and_question_cannot():
+    use_temp_db()
+    server.set_threshold(0.8)
+    high = server.create_asset(payload(machine_confidence=0.91, title="Clean"))
+    low = server.create_asset(payload(machine_confidence=0.2, title="Dim"))
+    flagged = server.create_asset(payload(machine_confidence=0.95, title="Messy", illegible=True))
+    assert high["review_state"] == "accepted"
+    assert high["machine_cleared"] is True
+    assert low["review_state"] == "pending"
+    assert flagged["review_state"] == "pending"
+    flags = [row["TITLE"] for row in server.export_rows()]
+    assert flags == ["Clean"]
+
+
+def test_numbers_are_unique_under_threads():
+    use_temp_db()
+    found = []
+
+    def work():
+        asset = server.create_asset(payload(title="Race"))
+        found.append(asset["file_number"])
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(found) == list(range(1, 9))
+
+
+def test_block_does_not_reuse_numbers():
+    use_temp_db()
+    block = server.reserve_block("Ada")
+    assert block["start_n"] == 1 and block["end_n"] == 20
+    asset = server.create_asset(payload(block_id=block["id"]))
+    other = server.create_asset(payload())
+    assert asset["file_number"] == 1
+    assert other["file_number"] == 21
+
+
+if __name__ == "__main__":
+    test_issue_keep_legacy_and_photos()
+    test_machine_score_cannot_clear_without_threshold()
+    test_person_clears_one_t_row_with_issued_ids()
+    test_correction_and_queue_hold()
+    test_threshold_can_clear_and_question_cannot()
+    test_numbers_are_unique_under_threads()
+    test_block_does_not_reuse_numbers()
+    print("ok")

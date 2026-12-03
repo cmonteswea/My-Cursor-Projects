@@ -1,0 +1,454 @@
+const ROLES = ["overview", "legend", "secondary_label", "barcode", "other"];
+const app = document.querySelector("#app");
+
+function route() {
+  const hash = location.hash || "#/";
+  if (hash.startsWith("#/asset/")) return review(hash.split("/")[2]);
+  if (hash === "#/queue") return queue();
+  if (hash === "#/export") return exportView();
+  if (hash === "#/settings") return settingsView();
+  return capture();
+}
+
+window.addEventListener("hashchange", route);
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) {
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "Request failed");
+    return body;
+  }
+  if (!response.ok) throw new Error("Request failed");
+  return response;
+}
+
+function fileToPayload(file, role) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ role, name: file.name, data: reader.result });
+    reader.onerror = () => reject(new Error("Could not read a photo"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function capture() {
+  app.innerHTML = `
+    <section class="card">
+      <h2>Photograph an asset</h2>
+      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. It then issues one new file number and one new barcode. Numbers already on the asset are stored beside those, and they stay off the MLS row.</p>
+      <form id="capture">
+        <div id="shots"></div>
+        <p><button type="button" id="add-shot">Add another photo</button></p>
+        <div class="grid">
+          <label>Kind
+            <select name="asset_kind">
+              <option value="media_carrier">Media carrier</option>
+              <option value="finished_good">Finished good</option>
+              <option value="carton">Carton</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </label>
+          <label>Pallet id <input name="pallet_id" placeholder="P014"></label>
+          <label>Layer <input name="layer"></label>
+          <label>Position <input name="position"></label>
+        </div>
+        <h3>What is written on it</h3>
+        <div class="grid">
+          ${field("Title", "title")}
+          ${field("Artist", "artist")}
+          ${field("Date as written", "rel_rec_date")}
+          ${field("Duration", "duration")}
+          ${field("Speed", "speed")}
+          ${field("Channels", "channel")}
+          ${field("Format", "format")}
+          ${field("Label", "label")}
+          ${field("Studio", "studio")}
+          ${field("Producer", "producer")}
+          ${field("Engineer", "engineer")}
+          <label>Audio or video
+            <select name="content_type_code">
+              <option value=""></option>
+              <option>AUDIO</option>
+              <option>VIDEO</option>
+            </select>
+          </label>
+          ${field("UPC", "upc")}
+          ${field("ISRC", "isrc")}
+          ${field("Location", "location")}
+          ${field("Repertoire id", "repertoire_id")}
+          ${field("Digital filename, if written", "filename")}
+          ${field("Box barcode, if it is a separate box code", "box_barcode")}
+        </div>
+        <label>Comments from the legend <textarea name="comments"></textarea></label>
+        <h3>Already on the asset</h3>
+        <div id="legacy-files"></div>
+        <p><button type="button" id="add-legacy-file">Add a legacy file number</button></p>
+        <div id="legacy-codes"></div>
+        <p><button type="button" id="add-legacy-code">Add a legacy barcode</button></p>
+        <h3>Recordings listed on the legend</h3>
+        <div id="recordings"></div>
+        <p><button type="button" id="add-recording">Add a recording</button></p>
+        <div class="grid">
+          <label>Machine confidence, 0 to 1 <input name="machine_confidence" inputmode="decimal" placeholder="optional"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="illegible"> Something on the legend is illegible</label>
+        <label class="check"><input type="checkbox" name="disagreement"> Typed text and handwriting disagree</label>
+        <p class="meta">Until a confidence threshold is saved in Settings, a machine score cannot clear this asset. It stays in the queue for a person.</p>
+        <p><button class="primary" type="submit">Save asset and issue identifiers</button></p>
+        <p id="capture-error" class="error"></p>
+      </form>
+    </section>`;
+  const shots = document.querySelector("#shots");
+  const addShot = (role) => {
+    const block = document.createElement("div");
+    block.className = "shot";
+    block.innerHTML = `
+      <label>Role
+        <select class="role">${ROLES.map((item) => `<option ${item === role ? "selected" : ""}>${item}</option>`).join("")}</select>
+      </label>
+      <label>Photo <input class="file" type="file" accept="image/*" capture="environment"></label>`;
+    shots.appendChild(block);
+  };
+  addShot("overview");
+  addShot("legend");
+  document.querySelector("#add-shot").onclick = () => addShot("legend");
+  const addLegacy = (target, placeholder) => {
+    const input = document.createElement("input");
+    input.placeholder = placeholder;
+    input.className = "legacy";
+    document.querySelector(target).appendChild(input);
+  };
+  document.querySelector("#add-legacy-file").onclick = () => addLegacy("#legacy-files", "File number already on the asset");
+  document.querySelector("#add-legacy-code").onclick = () => addLegacy("#legacy-codes", "Barcode already on the asset");
+  document.querySelector("#add-recording").onclick = () => {
+    const block = document.createElement("div");
+    block.className = "grid recording";
+    block.innerHTML = `${field("Recording title", "rec_title")}${field("Recording ISRC", "rec_isrc")}${field("Recording note", "rec_comments")}`;
+    document.querySelector("#recordings").appendChild(block);
+  };
+  document.querySelector("#capture").onsubmit = async (event) => {
+    event.preventDefault();
+    const error = document.querySelector("#capture-error");
+    error.textContent = "";
+    try {
+      const photos = [];
+      for (const shot of shots.querySelectorAll(".shot")) {
+        const file = shot.querySelector(".file").files[0];
+        if (!file) continue;
+        photos.push(await fileToPayload(file, shot.querySelector(".role").value));
+      }
+      if (!photos.length) throw new Error("Add at least one photo.");
+      const form = new FormData(event.target);
+      const recordings = [...document.querySelectorAll(".recording")].map((block) => ({
+        title: block.querySelector("[name=rec_title]").value,
+        isrc: block.querySelector("[name=rec_isrc]").value,
+        comments: block.querySelector("[name=rec_comments]").value,
+      })).filter((item) => item.title.trim());
+      const asset = await api("/api/assets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          photos,
+          asset_kind: form.get("asset_kind"),
+          pallet_id: form.get("pallet_id"),
+          layer: form.get("layer"),
+          position: form.get("position"),
+          title: form.get("title"),
+          artist: form.get("artist"),
+          rel_rec_date: form.get("rel_rec_date"),
+          duration: form.get("duration"),
+          speed: form.get("speed"),
+          channel: form.get("channel"),
+          format: form.get("format"),
+          label: form.get("label"),
+          studio: form.get("studio"),
+          producer: form.get("producer"),
+          engineer: form.get("engineer"),
+          content_type_code: form.get("content_type_code"),
+          upc: form.get("upc"),
+          isrc: form.get("isrc"),
+          location: form.get("location"),
+          repertoire_id: form.get("repertoire_id"),
+          comments: form.get("comments"),
+          filename: form.get("filename"),
+          box_barcode: form.get("box_barcode"),
+          machine_confidence: form.get("machine_confidence"),
+          illegible: form.get("illegible") === "on",
+          disagreement: form.get("disagreement") === "on",
+          legacy_file_numbers: [...document.querySelectorAll("#legacy-files .legacy")].map((node) => node.value),
+          legacy_barcodes: [...document.querySelectorAll("#legacy-codes .legacy")].map((node) => node.value),
+          recordings,
+        }),
+      });
+      location.hash = `#/asset/${asset.id}`;
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  };
+}
+
+function field(label, name) {
+  return `<label>${label}<input name="${name}"></label>`;
+}
+
+async function queue() {
+  const data = await api("/api/assets");
+  const waiting = data.assets.filter((asset) => !asset.export_ready);
+  const cleared = data.assets.filter((asset) => asset.export_ready);
+  app.innerHTML = `
+    <section class="card">
+      <h2>Review queue</h2>
+      <p class="meta">${thresholdText(data.settings)} Cleared assets stay out of this list and are the only ones exported.</p>
+      ${waiting.length ? waiting.map(queueCard).join("") : "<p>The queue is empty.</p>"}
+    </section>
+    <section class="card">
+      <h2>Cleared</h2>
+      ${cleared.length ? cleared.map(queueCard).join("") : "<p>Nothing is cleared yet.</p>"}
+    </section>`;
+}
+
+function thresholdText(settings) {
+  if (settings.confidence_threshold === null || settings.confidence_threshold === undefined) {
+    return "No confidence threshold is saved, so a machine score cannot clear a row.";
+  }
+  return `A machine score at or above ${settings.confidence_threshold} can clear a row that is not otherwise in question.`;
+}
+
+function queueCard(asset) {
+  const state = asset.export_ready ? "ok" : "wait";
+  return `<article class="queue-item">
+    <div>
+      <span class="pill ${state}">${asset.review_state}</span>
+      <strong> ${asset.title || "Untitled"} </strong>
+      <div class="meta">File ${asset.file_number} · barcode ${asset.asset_barcode} · ${asset.photos.length} photo${asset.photos.length === 1 ? "" : "s"}</div>
+    </div>
+    <a class="button" href="#/asset/${asset.id}">Open</a>
+  </article>`;
+}
+
+async function review(id) {
+  const asset = await api(`/api/assets/${id}`);
+  app.innerHTML = `
+    <section class="card">
+      <div class="ids">
+        <div class="id"><span class="meta">Primary file number</span><strong>${asset.file_number}</strong></div>
+        <div class="id"><span class="meta">Primary barcode</span><strong>${asset.asset_barcode}</strong></div>
+      </div>
+      <p class="meta">These issued values are what the MLS T row will use. Legacy values stay on this asset and are not written into those columns.</p>
+      <p><span class="pill ${asset.export_ready ? "ok" : "wait"}">${asset.export_ready ? "Cleared for export" : "In the queue"}</span>
+      ${asset.machine_confidence === null ? "" : `<span class="pill">machine ${asset.machine_confidence}</span>`}</p>
+      <div class="gallery">${asset.photos.map((photo) => `<figure><img src="${photo.url}" alt="${photo.role}"><figcaption class="meta">${photo.role} ${photo.ordinal}</figcaption></figure>`).join("")}</div>
+      <form id="more">
+        <div class="grid">
+          <label>Role <select name="role">${ROLES.map((role) => `<option>${role}</option>`).join("")}</select></label>
+          <label>Another photo <input name="file" type="file" accept="image/*" capture="environment"></label>
+        </div>
+        <button type="submit">Keep this photo on the asset</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>Review</h2>
+      <form id="review">
+        <div class="grid">
+          <label>Kind
+            <select name="asset_kind">
+              ${["media_carrier", "finished_good", "carton", "unknown"].map((kind) => `<option ${kind === asset.asset_kind ? "selected" : ""}>${kind}</option>`).join("")}
+            </select>
+          </label>
+          ${reviewField("Title", "title", asset.title)}
+          ${reviewField("Artist", "artist", asset.artist)}
+          ${reviewField("Date as written", "rel_rec_date", asset.rel_rec_date)}
+          ${reviewField("Duration", "duration", asset.duration)}
+          ${reviewField("Speed", "speed", asset.speed)}
+          ${reviewField("Channels", "channel", asset.channel)}
+          ${reviewField("Format", "format", asset.format)}
+          ${reviewField("Label", "label", asset.label)}
+          ${reviewField("Studio", "studio", asset.studio)}
+          ${reviewField("Producer", "producer", asset.producer)}
+          ${reviewField("Engineer", "engineer", asset.engineer)}
+          ${reviewField("Audio or video", "content_type_code", asset.content_type_code)}
+          ${reviewField("UPC", "upc", asset.upc)}
+          ${reviewField("ISRC", "isrc", asset.isrc)}
+          ${reviewField("Location", "location", asset.location)}
+          ${reviewField("Repertoire id", "repertoire_id", asset.repertoire_id)}
+          ${reviewField("Filename", "filename", asset.filename)}
+          ${reviewField("Box barcode", "box_barcode", asset.box_barcode)}
+        </div>
+        <label>Comments <textarea name="comments">${escapeText(asset.comments || "")}</textarea></label>
+        <h3>Legacy file numbers</h3>
+        <div id="legacy-files">${(asset.legacy_file_numbers || []).map((value) => `<input class="legacy" value="${escapeAttr(value)}">`).join("")}</div>
+        <p><button type="button" id="add-legacy-file">Add a legacy file number</button></p>
+        <h3>Legacy barcodes</h3>
+        <div id="legacy-codes">${(asset.legacy_barcodes || []).map((value) => `<input class="legacy" value="${escapeAttr(value)}">`).join("")}</div>
+        <p><button type="button" id="add-legacy-code">Add a legacy barcode</button></p>
+        <h3>Recordings on the legend</h3>
+        <div id="recordings">${(asset.recordings || []).map((item) => recordingBlock(item)).join("")}</div>
+        <p><button type="button" id="add-recording">Add a recording</button></p>
+        <label class="check"><input type="checkbox" name="illegible" ${asset.illegible ? "checked" : ""}> Illegible text remains</label>
+        <label class="check"><input type="checkbox" name="disagreement" ${asset.disagreement ? "checked" : ""}> Typed text and handwriting still disagree</label>
+        <div class="row">
+          <button class="primary" name="action" value="accept">Accept</button>
+          <button name="action" value="correct">Save corrections</button>
+          <button class="warn" name="action" value="question">Keep in question</button>
+          <button class="warn" name="action" value="recapture">Needs another photo</button>
+        </div>
+        <p id="review-error" class="error"></p>
+      </form>
+    </section>`;
+  document.querySelector("#add-legacy-file").onclick = () => addInput("#legacy-files");
+  document.querySelector("#add-legacy-code").onclick = () => addInput("#legacy-codes");
+  document.querySelector("#add-recording").onclick = () => {
+    document.querySelector("#recordings").insertAdjacentHTML("beforeend", recordingBlock({}));
+  };
+  document.querySelector("#more").onsubmit = async (event) => {
+    event.preventDefault();
+    const file = event.target.file.files[0];
+    if (!file) return;
+    const photo = await fileToPayload(file, event.target.role.value);
+    await api(`/api/assets/${id}/photos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photos: [photo] }),
+    });
+    review(id);
+  };
+  document.querySelector("#review").onsubmit = async (event) => {
+    event.preventDefault();
+    const error = document.querySelector("#review-error");
+    error.textContent = "";
+    const submitter = event.submitter;
+    const form = new FormData(event.target);
+    const recordings = [...document.querySelectorAll(".recording")].map((block) => ({
+      title: block.querySelector("[name=rec_title]").value,
+      isrc: block.querySelector("[name=rec_isrc]").value,
+      comments: block.querySelector("[name=rec_comments]").value,
+    }));
+    try {
+      await api(`/api/assets/${id}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: submitter.value,
+          asset_kind: form.get("asset_kind"),
+          title: form.get("title"),
+          artist: form.get("artist"),
+          rel_rec_date: form.get("rel_rec_date"),
+          duration: form.get("duration"),
+          speed: form.get("speed"),
+          channel: form.get("channel"),
+          format: form.get("format"),
+          label: form.get("label"),
+          studio: form.get("studio"),
+          producer: form.get("producer"),
+          engineer: form.get("engineer"),
+          content_type_code: form.get("content_type_code"),
+          upc: form.get("upc"),
+          isrc: form.get("isrc"),
+          location: form.get("location"),
+          repertoire_id: form.get("repertoire_id"),
+          comments: form.get("comments"),
+          filename: form.get("filename"),
+          box_barcode: form.get("box_barcode"),
+          illegible: form.get("illegible") === "on",
+          disagreement: form.get("disagreement") === "on",
+          legacy_file_numbers: [...document.querySelectorAll("#legacy-files .legacy")].map((node) => node.value),
+          legacy_barcodes: [...document.querySelectorAll("#legacy-codes .legacy")].map((node) => node.value),
+          recordings,
+        }),
+      });
+      review(id);
+    } catch (err) {
+      error.textContent = err.message;
+    }
+  };
+}
+
+function reviewField(label, name, value) {
+  return `<label>${label}<input name="${name}" value="${escapeAttr(value || "")}"></label>`;
+}
+
+function recordingBlock(item) {
+  return `<div class="grid recording">${fieldValue("Recording title", "rec_title", item.title || "")}${fieldValue("Recording ISRC", "rec_isrc", item.isrc || "")}${fieldValue("Recording note", "rec_comments", item.comments || "")}</div>`;
+}
+
+function fieldValue(label, name, value) {
+  return `<label>${label}<input name="${name}" value="${escapeAttr(value)}"></label>`;
+}
+
+function addInput(selector) {
+  const input = document.createElement("input");
+  input.className = "legacy";
+  document.querySelector(selector).appendChild(input);
+}
+
+function escapeAttr(value) {
+  return String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+}
+
+function escapeText(value) {
+  return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+}
+
+async function exportView() {
+  const data = await api("/api/assets");
+  const ready = data.assets.filter((asset) => asset.export_ready);
+  const waiting = data.assets.filter((asset) => !asset.export_ready);
+  app.innerHTML = `
+    <section class="card">
+      <h2>MLS workbook</h2>
+      <p class="meta">Sheet1, columns A–AK. One T row per cleared asset. An R row only when that legend lists a recording. ${waiting.length} asset${waiting.length === 1 ? "" : "s"} stay in the queue and out of the file.</p>
+      <p><a class="button primary" href="/api/export.xlsx">Download mls-upload.xlsx</a></p>
+      ${ready.map((asset) => `<p><strong>${asset.title || "Untitled"}</strong> <span class="meta">T row · file ${asset.file_number} · barcode ${asset.asset_barcode}${asset.recordings.length ? ` · ${asset.recordings.length} R row${asset.recordings.length === 1 ? "" : "s"}` : ""}</span></p>`).join("") || "<p>No cleared assets yet.</p>"}
+    </section>`;
+}
+
+async function settingsView() {
+  const data = await api("/api/settings");
+  app.innerHTML = `
+    <section class="card">
+      <h2>Confidence threshold</h2>
+      <p class="meta">Leave this empty and a machine score cannot clear a row. A person accepts or corrects it.</p>
+      <form id="threshold">
+        <label>Threshold from 0 to 1 <input name="confidence_threshold" value="${data.confidence_threshold ?? ""}" placeholder="not set"></label>
+        <button class="primary" type="submit">Save threshold</button>
+      </form>
+      <p class="meta">Next file number ${data.next_file}. Next issued barcode ${data.next_barcode}.</p>
+    </section>
+    <section class="card">
+      <h2>Reserve a block of 20</h2>
+      <p class="meta">One transaction takes the next 20 file numbers for an operator who will be away from the counter. Unused numbers in the block are not given out again.</p>
+      <form id="block" class="row">
+        <label>Operator <input name="operator" required></label>
+        <button type="submit">Reserve</button>
+      </form>
+      ${(data.blocks || []).map((block) => `<p class="meta">${block.operator}: ${block.start_n}–${block.end_n}, next ${block.next_n}</p>`).join("")}
+      <p id="settings-error" class="error"></p>
+    </section>`;
+  document.querySelector("#threshold").onsubmit = async (event) => {
+    event.preventDefault();
+    const value = new FormData(event.target).get("confidence_threshold");
+    try {
+      await api("/api/settings/threshold", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confidence_threshold: value }),
+      });
+      settingsView();
+    } catch (err) {
+      document.querySelector("#settings-error").textContent = err.message;
+    }
+  };
+  document.querySelector("#block").onsubmit = async (event) => {
+    event.preventDefault();
+    await api("/api/blocks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ operator: new FormData(event.target).get("operator") }),
+    });
+    settingsView();
+  };
+}
+
+route();
