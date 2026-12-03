@@ -10,13 +10,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.sax.saxutils import escape
 
@@ -161,8 +167,27 @@ def connect() -> sqlite3.Connection:
           box_barcode TEXT,
           recordings_json TEXT NOT NULL,
           original_json TEXT NOT NULL,
+          known_tracks_json TEXT NOT NULL DEFAULT '[]',
+          missing_titles_json TEXT NOT NULL DEFAULT '[]',
+          suggestions_json TEXT NOT NULL DEFAULT '[]',
+          lookup_source TEXT,
+          lookup_url TEXT,
           reviewer TEXT,
           reviewed_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS release_cache (
+          cache_key TEXT PRIMARY KEY,
+          payload TEXT NOT NULL,
+          looked_up_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS asset_matches (
+          id INTEGER PRIMARY KEY,
+          earlier_id TEXT NOT NULL REFERENCES assets(id),
+          later_id TEXT NOT NULL REFERENCES assets(id),
+          shared_titles_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE (earlier_id, later_id)
         );
         CREATE TABLE IF NOT EXISTS photos (
           id INTEGER PRIMARY KEY,
@@ -183,6 +208,16 @@ def connect() -> sqlite3.Connection:
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE counter ADD COLUMN {name} {definition}")
+    asset_columns = {info[1] for info in conn.execute("PRAGMA table_info(assets)")}
+    for name, definition in (
+        ("known_tracks_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("missing_titles_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("suggestions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("lookup_source", "TEXT"),
+        ("lookup_url", "TEXT"),
+    ):
+        if name not in asset_columns:
+            conn.execute(f"ALTER TABLE assets ADD COLUMN {name} {definition}")
     row = conn.execute("SELECT id FROM counter WHERE id = 1").fetchone()
     if row is None:
         conn.execute(
@@ -239,6 +274,10 @@ def asset_dict(row: sqlite3.Row, photos: list[dict] | None = None) -> dict:
     data["legacy_file_numbers"] = json.loads(data["legacy_file_numbers"])
     data["legacy_barcodes"] = json.loads(data["legacy_barcodes"])
     data["recordings"] = json.loads(data["recordings_json"])
+    data["known_tracks"] = json.loads(data.get("known_tracks_json") or "[]")
+    data["missing_titles"] = json.loads(data.get("missing_titles_json") or "[]")
+    data["suggestions"] = json.loads(data.get("suggestions_json") or "[]")
+    data["matches"] = matches_for(data["id"])
     data["in_question"] = bool(data["in_question"])
     data["illegible"] = bool(data["illegible"])
     data["disagreement"] = bool(data["disagreement"])
@@ -383,6 +422,395 @@ def issue_pair(conn: sqlite3.Connection, block_id: int | None) -> tuple[int, str
     return file_number, barcode
 
 
+CATALOG_UA = "TapeInventory/1.0 (https://github.com/cmonteswea/My-Cursor-Projects)"
+# Suggestion keys are staging fields that already map to MLS columns.
+SUGGESTION_FIELDS = (
+    ("artist", "Artist", "artist"),
+    ("title", "Title", "title"),
+    ("label", "Label", "label"),
+    ("rel_rec_date", "Date", "date"),
+    ("format", "Format", "format"),
+    ("upc", "UPC", "upc"),
+)
+
+
+def norm_text(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value or "")
+    text = "".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace())
+    return " ".join(text.split())
+
+
+def http_json(url: str, headers: dict | None = None) -> dict:
+    head = {"User-Agent": CATALOG_UA, "Accept": "application/json"}
+    if headers:
+        head.update(headers)
+    request = urllib.request.Request(url, headers=head)
+    with urllib.request.urlopen(request, timeout=12) as response:
+        return json.load(response)
+
+
+def discogs_release(artist: str, title: str) -> dict | None:
+    token = os.environ.get("DISCOGS_TOKEN", "").strip()
+    headers = {"Authorization": f"Discogs token={token}"} if token else {}
+    query = urlencode(
+        {"artist": artist, "release_title": title, "type": "release", "per_page": "1"}
+    )
+    try:
+        data = http_json(f"https://api.discogs.com/database/search?{query}", headers)
+        results = data.get("results") or []
+        if not results or not results[0].get("id"):
+            return None
+        release_id = results[0]["id"]
+        release = http_json(f"https://api.discogs.com/releases/{release_id}", headers)
+    except Exception:
+        return None
+    tracks = []
+    for item in release.get("tracklist") or []:
+        name = (item.get("title") or "").strip()
+        if name and item.get("type_") != "heading":
+            tracks.append(name)
+    artists = release.get("artists") or []
+    artist_name = ""
+    if artists:
+        artist_name = re.sub(r"\s*\(\d+\)$", "", artists[0].get("name") or "").strip()
+    labels = release.get("labels") or []
+    label = (labels[0].get("name") or "").strip() if labels else ""
+    date = (release.get("released") or "").strip()
+    if not date and release.get("year"):
+        date = str(release["year"])
+    formats = release.get("formats") or []
+    audio_format = (formats[0].get("name") or "").strip() if formats else ""
+    upc = ""
+    for identifier in release.get("identifiers") or []:
+        if (identifier.get("type") or "").lower() != "barcode":
+            continue
+        digits = re.sub(r"\D", "", identifier.get("value") or "")
+        if len(digits) in (12, 13, 14):
+            upc = digits
+            break
+    return {
+        "source": "Discogs",
+        "url": release.get("uri") or f"https://www.discogs.com/release/{release_id}",
+        "artist": artist_name,
+        "title": (release.get("title") or "").strip(),
+        "label": label,
+        "date": date,
+        "format": audio_format,
+        "upc": upc,
+        "tracks": tracks,
+    }
+
+
+def musicbrainz_release(artist: str, title: str) -> dict | None:
+    query = f'artist:"{artist.replace(chr(34), " ")}" AND release:"{title.replace(chr(34), " ")}"'
+    search = http_json(
+        "https://musicbrainz.org/ws/2/release/?"
+        + urlencode({"query": query, "fmt": "json", "limit": "1"})
+    )
+    releases = search.get("releases") or []
+    if not releases:
+        return None
+    mbid = releases[0]["id"]
+    time.sleep(1.1)
+    release = http_json(
+        f"https://musicbrainz.org/ws/2/release/{mbid}?inc=artists+labels+recordings&fmt=json"
+    )
+    parts = []
+    for credit in release.get("artist-credit") or []:
+        if isinstance(credit, str):
+            parts.append(credit)
+        else:
+            parts.append(credit.get("name") or "")
+    label = ""
+    for info in release.get("label-info") or []:
+        label = ((info.get("label") or {}).get("name") or "").strip()
+        if label:
+            break
+    audio_format = ""
+    tracks = []
+    for medium in release.get("media") or []:
+        if not audio_format and medium.get("format"):
+            audio_format = medium["format"]
+        for track in medium.get("tracks") or []:
+            name = (track.get("title") or "").strip()
+            if name:
+                tracks.append(name)
+    digits = re.sub(r"\D", "", release.get("barcode") or "")
+    return {
+        "source": "MusicBrainz",
+        "url": f"https://musicbrainz.org/release/{mbid}",
+        "artist": "".join(parts).strip(),
+        "title": (release.get("title") or "").strip(),
+        "label": label,
+        "date": (release.get("date") or "").strip(),
+        "format": audio_format,
+        "upc": digits if len(digits) in (12, 13, 14) else "",
+        "tracks": tracks,
+    }
+
+
+def lookup_release(artist: str, title: str) -> dict | None:
+    key = norm_text(artist) + "\n" + norm_text(title)
+    cached = CONN.execute(
+        "SELECT payload FROM release_cache WHERE cache_key = ?", (key,)
+    ).fetchone()
+    if cached:
+        payload = json.loads(cached["payload"])
+        return None if payload.get("miss") else payload
+    found = discogs_release(artist, title)
+    if not found:
+        found = musicbrainz_release(artist, title)
+    with Tx() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO release_cache (cache_key, payload, looked_up_at)
+            VALUES (?, ?, ?)
+            """,
+            (key, json.dumps({"miss": True} if not found else found), now_iso()),
+        )
+    return found
+
+
+def suggestion_list(found: dict) -> list[dict]:
+    items = []
+    for key, label, source_key in SUGGESTION_FIELDS:
+        value = (found.get(source_key) or "").strip()
+        if value:
+            items.append({"key": key, "label": label, "value": value, "status": "pending"})
+    seen = set()
+    for track in found.get("tracks") or []:
+        name = str(track).strip()
+        token = norm_text(name)
+        if name and token not in seen:
+            seen.add(token)
+            items.append({"key": "track", "label": "Track", "value": name, "status": "pending"})
+    return items
+
+
+def carried_norms(row: sqlite3.Row) -> set[str]:
+    names = []
+    if (row["title"] or "").strip():
+        names.append(row["title"])
+    for recording in json.loads(row["recordings_json"] or "[]"):
+        if recording.get("title"):
+            names.append(recording["title"])
+    return {norm_text(name) for name in names if norm_text(name)}
+
+
+def refresh_release(asset_id: str) -> None:
+    row = CONN.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+    if row is None:
+        return
+    artist = (row["artist"] or "").strip()
+    title = (row["title"] or "").strip()
+    if not artist or not title:
+        with Tx() as conn:
+            conn.execute(
+                """
+                UPDATE assets SET known_tracks_json = '[]', missing_titles_json = '[]',
+                  suggestions_json = '[]', lookup_source = NULL, lookup_url = NULL
+                WHERE id = ?
+                """,
+                (asset_id,),
+            )
+        link_matches(asset_id)
+        return
+    try:
+        found = lookup_release(artist, title)
+    except Exception:
+        return
+    if not found:
+        with Tx() as conn:
+            conn.execute(
+                """
+                UPDATE assets SET known_tracks_json = '[]', missing_titles_json = '[]',
+                  suggestions_json = '[]', lookup_source = NULL, lookup_url = NULL
+                WHERE id = ?
+                """,
+                (asset_id,),
+            )
+        link_matches(asset_id)
+        return
+    previous = {
+        (item["key"], item["value"]): item["status"]
+        for item in json.loads(row["suggestions_json"] or "[]")
+    }
+    suggestions = suggestion_list(found)
+    for item in suggestions:
+        item["status"] = previous.get((item["key"], item["value"]), "pending")
+    present = set()
+    for recording in json.loads(row["recordings_json"] or "[]"):
+        token = norm_text(recording.get("title") or "")
+        if token:
+            present.add(token)
+    if norm_text(title) in {norm_text(track) for track in found.get("tracks") or []}:
+        present.add(norm_text(title))
+    missing = []
+    for track in found.get("tracks") or []:
+        token = norm_text(track)
+        if token and token not in present and token not in {norm_text(item) for item in missing}:
+            missing.append(track)
+    with Tx() as conn:
+        conn.execute(
+            """
+            UPDATE assets SET known_tracks_json = ?, missing_titles_json = ?,
+              suggestions_json = ?, lookup_source = ?, lookup_url = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(found.get("tracks") or []),
+                json.dumps(missing),
+                json.dumps(suggestions),
+                found.get("source") or "",
+                found.get("url") or "",
+                asset_id,
+            ),
+        )
+    link_matches(asset_id)
+
+
+def link_matches(asset_id: str) -> None:
+    with Tx() as conn:
+        me = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if me is None:
+            return
+        others = conn.execute("SELECT * FROM assets WHERE id != ?", (asset_id,)).fetchall()
+        for other in others:
+            earlier, later = (me, other) if me["file_number"] < other["file_number"] else (other, me)
+            missing = json.loads(earlier["missing_titles_json"] or "[]")
+            carried = carried_norms(later)
+            overlap = []
+            seen = set()
+            for name in missing:
+                token = norm_text(name)
+                if token in carried and token not in seen:
+                    seen.add(token)
+                    overlap.append(name)
+            existing = conn.execute(
+                "SELECT * FROM asset_matches WHERE earlier_id = ? AND later_id = ?",
+                (earlier["id"], later["id"]),
+            ).fetchone()
+            if not overlap:
+                if existing and existing["status"] == "pending":
+                    conn.execute("DELETE FROM asset_matches WHERE id = ?", (existing["id"],))
+                continue
+            if existing:
+                if existing["status"] == "pending":
+                    conn.execute(
+                        "UPDATE asset_matches SET shared_titles_json = ? WHERE id = ?",
+                        (json.dumps(overlap), existing["id"]),
+                    )
+                continue
+            conn.execute(
+                """
+                INSERT INTO asset_matches (
+                  earlier_id, later_id, shared_titles_json, status, created_at
+                ) VALUES (?, ?, ?, 'pending', ?)
+                """,
+                (earlier["id"], later["id"], json.dumps(overlap), now_iso()),
+            )
+
+
+def matches_for(asset_id: str) -> list[dict]:
+    rows = CONN.execute(
+        """
+        SELECT m.id, m.earlier_id, m.later_id, m.shared_titles_json, m.status,
+               e.file_number AS earlier_file, e.title AS earlier_title, e.artist AS earlier_artist,
+               l.file_number AS later_file, l.title AS later_title, l.artist AS later_artist
+        FROM asset_matches m
+        JOIN assets e ON e.id = m.earlier_id
+        JOIN assets l ON l.id = m.later_id
+        WHERE m.earlier_id = ? OR m.later_id = ?
+        ORDER BY m.id
+        """,
+        (asset_id, asset_id),
+    ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "earlier_id": row["earlier_id"],
+            "later_id": row["later_id"],
+            "status": row["status"],
+            "shared_titles": json.loads(row["shared_titles_json"]),
+            "earlier_file": row["earlier_file"],
+            "earlier_title": row["earlier_title"],
+            "earlier_artist": row["earlier_artist"],
+            "later_file": row["later_file"],
+            "later_title": row["later_title"],
+            "later_artist": row["later_artist"],
+        }
+        for row in rows
+    ]
+
+
+def decide_suggestion(asset_id: str, index: int, action: str) -> dict:
+    if action not in ("accept", "dismiss"):
+        raise ValueError("Choose accept or dismiss.")
+    with Tx() as conn:
+        row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+        if row is None:
+            raise KeyError(asset_id)
+        items = json.loads(row["suggestions_json"] or "[]")
+        try:
+            item = items[int(index)]
+        except (IndexError, TypeError, ValueError) as exc:
+            raise ValueError("That suggestion is not on this asset.") from exc
+        if item.get("status") != "pending":
+            raise ValueError("That suggestion is already decided.")
+        if action == "dismiss":
+            item["status"] = "dismissed"
+        elif item["key"] == "track":
+            recordings = json.loads(row["recordings_json"] or "[]")
+            if any(norm_text(recording.get("title") or "") == norm_text(item["value"]) for recording in recordings):
+                raise ValueError("That title is already on the legend.")
+            recordings.append({"title": item["value"], "isrc": "", "comments": ""})
+            conn.execute(
+                "UPDATE assets SET recordings_json = ? WHERE id = ?",
+                (json.dumps(recordings), asset_id),
+            )
+            item["status"] = "accepted"
+        else:
+            statements = {
+                "artist": "UPDATE assets SET artist = ? WHERE id = ?",
+                "title": "UPDATE assets SET title = ? WHERE id = ?",
+                "label": "UPDATE assets SET label = ? WHERE id = ?",
+                "rel_rec_date": "UPDATE assets SET rel_rec_date = ? WHERE id = ?",
+                "format": "UPDATE assets SET format = ? WHERE id = ?",
+                "upc": "UPDATE assets SET upc = ? WHERE id = ?",
+            }
+            statement = statements.get(item["key"])
+            if statement is None:
+                raise ValueError("That suggestion does not map to a sheet column.")
+            if (row[item["key"]] or "").strip():
+                raise ValueError("The legend already has this. It was not overwritten.")
+            conn.execute(statement, (item["value"], asset_id))
+            item["status"] = "accepted"
+        conn.execute(
+            "UPDATE assets SET suggestions_json = ? WHERE id = ?",
+            (json.dumps(items), asset_id),
+        )
+    refresh_release(asset_id)
+    return get_asset(asset_id)
+
+
+def decide_match(match_id: int, action: str) -> dict:
+    if action not in ("confirm", "dismiss"):
+        raise ValueError("Choose confirm or dismiss.")
+    status = "confirmed" if action == "confirm" else "dismissed"
+    with Tx() as conn:
+        row = conn.execute("SELECT * FROM asset_matches WHERE id = ?", (int(match_id),)).fetchone()
+        if row is None:
+            raise KeyError(match_id)
+        conn.execute("UPDATE asset_matches SET status = ? WHERE id = ?", (status, row["id"]))
+    return {
+        "id": row["id"],
+        "earlier_id": row["earlier_id"],
+        "later_id": row["later_id"],
+        "status": status,
+        "shared_titles": json.loads(row["shared_titles_json"]),
+    }
+
+
 def create_asset(payload: dict) -> dict:
     photos = payload.get("photos") or []
     kind = (payload.get("asset_kind") or "unknown").strip() or "unknown"
@@ -468,6 +896,7 @@ def create_asset(payload: dict) -> dict:
         )
         save_photos(conn, asset_id, photos)
         maybe_machine_clear(asset_id)
+    refresh_release(asset_id)
     return get_asset(asset_id)
 
 
@@ -585,6 +1014,7 @@ def review_asset(asset_id: str, payload: dict) -> dict:
         # Issued identifiers never change during review.
         if state == "pending":
             maybe_machine_clear(asset_id)
+    refresh_release(asset_id)
     return get_asset(asset_id)
 
 
@@ -909,6 +1339,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path.endswith("/review") and path.startswith("/api/assets/"):
                 asset_id = path.split("/")[3]
                 self.send_json(review_asset(asset_id, payload))
+            elif path.endswith("/suggestions") and path.startswith("/api/assets/"):
+                asset_id = path.split("/")[3]
+                self.send_json(decide_suggestion(asset_id, payload.get("index"), payload.get("action")))
+            elif path.startswith("/api/matches/"):
+                self.send_json(decide_match(path.rsplit("/", 1)[-1], payload.get("action")))
             elif path == "/api/settings/threshold":
                 self.send_json(set_threshold(payload.get("confidence_threshold")))
             elif path == "/api/settings/sequence":

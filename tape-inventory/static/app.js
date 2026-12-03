@@ -216,13 +216,86 @@ function thresholdText(settings) {
   return `A machine score at or above ${settings.confidence_threshold} can clear a row that is not otherwise in question.`;
 }
 
+function normTitle(value) {
+  return (value || "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function legendBeside(asset, item) {
+  if (item.key === "track") {
+    const listed = (asset.recordings || []).some((recording) => normTitle(recording.title) === normTitle(item.value));
+    return { open: !listed, text: listed ? item.value : "Not on the legend" };
+  }
+  const value = (asset[item.key] || "").trim();
+  return { open: !value, text: value || "Empty" };
+}
+
+function releaseCard(asset) {
+  const suggestions = asset.suggestions || [];
+  if (!asset.lookup_source && !suggestions.length) return "";
+  const rows = suggestions.map((item, index) => {
+    const legend = legendBeside(asset, item);
+    const pending = item.status === "pending";
+    const note = item.status === "accepted" ? "Accepted onto the asset" : item.status === "dismissed" ? "Dismissed" : legend.open ? "" : "Legend value stays";
+    return `<div class="suggest">
+      <div><span class="meta">${escapeText(item.label)} on the legend</span><strong>${escapeText(legend.text)}</strong></div>
+      <div><span class="meta">Suggestion</span><strong>${escapeText(item.value)}</strong>
+        <div class="row">
+          ${pending && legend.open ? `<button type="button" data-suggestion="accept" data-index="${index}">Accept</button>` : ""}
+          ${pending ? `<button type="button" class="warn" data-suggestion="dismiss" data-index="${index}">Dismiss</button>` : `<span class="meta">${note}</span>`}
+          ${pending && !legend.open ? `<span class="meta">${note}</span>` : ""}
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+  const missing = (asset.missing_titles || []).length
+    ? `<p class="meta">Songs on this release that are not on the legend: ${escapeText(asset.missing_titles.join(", "))}</p>`
+    : "";
+  const source = asset.lookup_url
+    ? `<a href="${escapeAttr(asset.lookup_url)}">${escapeText(asset.lookup_source)}</a>`
+    : escapeText(asset.lookup_source || "the release");
+  return `<section class="card">
+    <h2>Suggestions beside the legend</h2>
+    <p class="meta">From ${source}. Nothing is written until each suggestion is accepted. A value already on the legend stays.</p>
+    ${missing}
+    ${rows || "<p class='meta'>This release had no fields that map onto the sheet.</p>"}
+    <p id="suggest-error" class="error"></p>
+  </section>`;
+}
+
+function matchCard(asset) {
+  const matches = (asset.matches || []).filter((item) => item.status !== "dismissed");
+  if (!matches.length) return "";
+  const rows = matches.map((item) => {
+    const otherIsLater = item.earlier_id === asset.id;
+    const otherId = otherIsLater ? item.later_id : item.earlier_id;
+    const otherFile = otherIsLater ? item.later_file : item.earlier_file;
+    const otherTitle = otherIsLater ? item.later_title : item.earlier_title;
+    const otherArtist = otherIsLater ? item.later_artist : item.earlier_artist;
+    const actions = item.status === "pending"
+      ? `<div class="row"><button type="button" data-match="confirm" data-id="${item.id}">Confirm match</button><button type="button" class="warn" data-match="dismiss" data-id="${item.id}">Dismiss</button></div>`
+      : `<p class="meta">Confirmed. These two assets stay separate.</p>`;
+    return `<article>
+      <span class="pill wait">${item.status === "pending" ? "Possible match" : "Match confirmed"}</span>
+      <p><a href="#/asset/${otherId}">File ${otherFile}</a> · ${escapeText(otherArtist || "No artist")} · ${escapeText(otherTitle || "Untitled")}</p>
+      <p class="meta">Shared titles: ${escapeText((item.shared_titles || []).join(", "))}</p>
+      ${actions}
+    </article>`;
+  }).join("");
+  return `<section class="card"><h2>Possible matches</h2><p class="meta">A match is only a flag. Confirming it does not merge the assets or copy a legend.</p>${rows}<p id="match-error" class="error"></p></section>`;
+}
+
 function queueCard(asset) {
   const state = asset.export_ready ? "ok" : "wait";
   return `<article class="queue-item">
     <div>
       <span class="pill ${state}">${asset.review_state}</span>
       <strong> ${asset.title || "Untitled"} </strong>
-      <div class="meta">File ${asset.file_number} · barcode ${asset.asset_barcode} · ${asset.photos.length} photo${asset.photos.length === 1 ? "" : "s"}</div>
+      <div class="meta">File ${asset.file_number} · barcode ${asset.asset_barcode} · ${asset.photos.length} photo${asset.photos.length === 1 ? "" : "s"} ${(asset.matches || []).some((item) => item.status === "pending") ? '<span class="pill wait">Possible match</span>' : ""}</div>
     </div>
     <a class="button" href="#/asset/${asset.id}">Open</a>
   </article>`;
@@ -248,6 +321,8 @@ async function review(id) {
         <button type="submit">Keep this photo on the asset</button>
       </form>
     </section>
+    ${matchCard(asset)}
+    ${releaseCard(asset)}
     <section class="card">
       <h2>Review</h2>
       <form id="review">
@@ -314,6 +389,38 @@ async function review(id) {
     });
     review(id);
   };
+  document.querySelectorAll("[data-suggestion]").forEach((button) => {
+    button.onclick = async () => {
+      const error = document.querySelector("#suggest-error");
+      error.textContent = "";
+      try {
+        await api(`/api/assets/${id}/suggestions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ index: Number(button.dataset.index), action: button.dataset.suggestion }),
+        });
+        review(id);
+      } catch (err) {
+        error.textContent = err.message;
+      }
+    };
+  });
+  document.querySelectorAll("[data-match]").forEach((button) => {
+    button.onclick = async () => {
+      const error = document.querySelector("#match-error");
+      error.textContent = "";
+      try {
+        await api(`/api/matches/${button.dataset.id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: button.dataset.match }),
+        });
+        review(id);
+      } catch (err) {
+        error.textContent = err.message;
+      }
+    };
+  });
   document.querySelector("#review").onsubmit = async (event) => {
     event.preventDefault();
     const error = document.querySelector("#review-error");

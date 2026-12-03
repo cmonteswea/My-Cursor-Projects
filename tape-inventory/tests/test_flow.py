@@ -27,6 +27,7 @@ def use_temp_db():
     if server.CONN is not None:
         server.CONN.close()
     server.CONN = server.connect()
+    server.lookup_release = lambda artist, title: None
     return folder
 
 
@@ -206,6 +207,82 @@ def test_prefix_and_starts_before_first_issue():
         raise AssertionError("a prefix may only be letters")
 
 
+def catalog_release(artist, title):
+    return {
+        "source": "Discogs",
+        "url": "https://www.discogs.com/release/1",
+        "artist": artist,
+        "title": title,
+        "label": "Warner Records",
+        "date": "2016-06-03",
+        "format": "CD",
+        "upc": "093624919391",
+        "tracks": ["Night Take", "Road Trippin", "From the Ground Up"],
+    }
+
+
+def test_suggestions_stay_beside_the_legend_until_accepted():
+    use_temp_db()
+    server.lookup_release = catalog_release
+    first = server.create_asset(payload(recordings=[{"title": "Night Take"}]))
+    assert first["lookup_source"] == "Discogs"
+    assert first["missing_titles"] == ["Road Trippin", "From the Ground Up"]
+    assert all(item["status"] == "pending" for item in first["suggestions"])
+    title_index = next(index for index, item in enumerate(first["suggestions"]) if item["key"] == "title")
+    try:
+        server.decide_suggestion(first["id"], title_index, "accept")
+    except ValueError as exc:
+        assert "not overwritten" in str(exc)
+    else:
+        raise AssertionError("a legend value should stay")
+    untouched = server.get_asset(first["id"])
+    assert untouched["title"] == "Night Take"
+    assert untouched["label"] == ""
+    cleared = server.review_asset(first["id"], {**payload(recordings=[{"title": "Night Take"}]), "action": "accept"})
+    assert cleared["review_state"] == "accepted"
+    exported = server.export_rows()[0]
+    assert exported["TITLE"] == "Night Take"
+    assert exported["LABEL"] == ""
+    assert "Warner Records" not in json.dumps(server.export_rows())
+    label_index = next(index for index, item in enumerate(cleared["suggestions"]) if item["key"] == "label")
+    with_label = server.decide_suggestion(first["id"], label_index, "accept")
+    assert with_label["label"] == "Warner Records"
+    assert with_label["title"] == "Night Take"
+    assert server.export_rows()[0]["LABEL"] == "Warner Records"
+    track_index = next(
+        index for index, item in enumerate(with_label["suggestions"]) if item["key"] == "track" and item["value"] == "Road Trippin"
+    )
+    with_track = server.decide_suggestion(first["id"], track_index, "accept")
+    assert [item["title"] for item in with_track["recordings"]] == ["Night Take", "Road Trippin"]
+    assert with_track["missing_titles"] == ["From the Ground Up"]
+    second = server.create_asset(payload(title="From the Ground Up", recordings=[]))
+    pending = [item for item in second["matches"] if item["status"] == "pending"]
+    assert len(pending) == 1
+    assert pending[0]["earlier_id"] == first["id"]
+    assert pending[0]["shared_titles"] == ["From the Ground Up"]
+    confirmed = server.decide_match(pending[0]["id"], "confirm")
+    assert confirmed["status"] == "confirmed"
+    left = server.get_asset(first["id"])
+    right = server.get_asset(second["id"])
+    assert left["file_number"] != right["file_number"]
+    assert left["title"] == "Night Take"
+    assert right["title"] == "From the Ground Up"
+    assert left["file_number"] == first["file_number"]
+    blank = server.create_asset(payload(artist="", title="Untitled shell"))
+    assert blank["suggestions"] == []
+    assert blank["missing_titles"] == []
+    use_temp_db()
+    server.lookup_release = catalog_release
+    earlier = server.create_asset(payload(recordings=[]))
+    later = server.create_asset(payload(title="Road Trippin", recordings=[]))
+    match = [item for item in later["matches"] if item["status"] == "pending"][0]
+    server.decide_match(match["id"], "dismiss")
+    saved = server.review_asset(later["id"], {**payload(title="Road Trippin", recordings=[]), "action": "question"})
+    assert not [item for item in saved["matches"] if item["status"] == "pending"]
+    assert any(item["status"] == "dismissed" for item in saved["matches"])
+    assert earlier["file_number"] != later["file_number"]
+
+
 def test_block_does_not_reuse_numbers():
     use_temp_db()
     block = server.reserve_block("Ada")
@@ -223,5 +300,6 @@ if __name__ == "__main__":
     test_correction_and_queue_hold()
     test_threshold_can_clear_and_question_cannot()
     test_numbers_are_unique_under_threads()
+    test_suggestions_stay_beside_the_legend_until_accepted()
     test_block_does_not_reuse_numbers()
     print("ok")

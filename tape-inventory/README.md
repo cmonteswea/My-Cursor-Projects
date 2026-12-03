@@ -21,6 +21,7 @@ Open http://127.0.0.1:8765
 - Keeps file numbers and barcodes already on the asset as legacy values. The MLS T row gets the issued values.
 - Holds a review queue. A machine score cannot clear a row until a confidence threshold is saved. A person can accept or correct a row. Export includes only cleared assets.
 - Writes `Sheet1` with columns A–AK. One T row per cleared asset. An R row only when the legend lists a separate recording.
+- When artist and title are present, looks up a public release. Discogs is used when `DISCOGS_TOKEN` is already set. Otherwise the public MusicBrainz catalog is used. Suggestions sit beside the legend and are written only when a person accepts each one. A later asset that carries a song the earlier release is missing is flagged as a possible match. Confirming a match does not merge the two assets.
 
 ## Check
 
