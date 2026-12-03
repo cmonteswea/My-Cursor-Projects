@@ -37,7 +37,7 @@ function capture() {
   app.innerHTML = `
     <section class="card">
       <h2>Photograph an asset</h2>
-      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. It then issues one new file number and one new barcode. Numbers already on the asset are stored beside those, and they stay off the MLS row.</p>
+      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. It then issues one new file number and one new barcode. Set the barcode letters and the first number under Settings before the first asset. Numbers already on the asset stay beside the issued ones and stay off the MLS row.</p>
       <form id="capture">
         <div id="shots"></div>
         <p><button type="button" id="add-shot">Add another photo</button></p>
@@ -406,7 +406,30 @@ async function exportView() {
 
 async function settingsView() {
   const data = await api("/api/settings");
+  const fileLocked = data.file_numbers_issued ? "disabled" : "";
+  const barcodeLocked = data.barcodes_issued ? "disabled" : "";
   app.innerHTML = `
+    <section class="card">
+      <h2>File numbers and barcodes</h2>
+      <p class="meta">Set these before the first one is issued. File numbers are plain integers, with no letters. Barcodes are the letters plus the number, then the number goes up by 1. An issued barcode is never reused. It is the primary ASSET_BARCODE. A barcode already on the asset stays legacy.</p>
+      <form id="sequence">
+        <div class="grid">
+          <label>First file number
+            <input name="file_start" inputmode="numeric" value="${data.next_file}" ${fileLocked}>
+          </label>
+          <label>Barcode letters
+            <input name="barcode_prefix" value="${escapeAttr(data.barcode_prefix || "")}" maxlength="12" placeholder="K" ${barcodeLocked}>
+          </label>
+          <label>First barcode number
+            <input name="barcode_start" inputmode="numeric" value="${data.next_barcode}" ${barcodeLocked}>
+          </label>
+        </div>
+        <p class="meta">Next file number: ${data.next_file}. Next barcode: ${data.next_barcode_value}.</p>
+        ${data.file_numbers_issued && data.barcodes_issued ? "<p class=\"meta\">Both sequences have started, so these stay as they are.</p>" : ""}
+        <button class="primary" type="submit">Save starts</button>
+      </form>
+      <p id="sequence-error" class="error"></p>
+    </section>
     <section class="card">
       <h2>Confidence threshold</h2>
       <p class="meta">Leave this empty and a machine score cannot clear a row. A person accepts or corrects it.</p>
@@ -414,7 +437,6 @@ async function settingsView() {
         <label>Threshold from 0 to 1 <input name="confidence_threshold" value="${data.confidence_threshold ?? ""}" placeholder="not set"></label>
         <button class="primary" type="submit">Save threshold</button>
       </form>
-      <p class="meta">Next file number ${data.next_file}. Next issued barcode ${data.next_barcode}.</p>
     </section>
     <section class="card">
       <h2>Reserve a block of 20</h2>
@@ -426,6 +448,26 @@ async function settingsView() {
       ${(data.blocks || []).map((block) => `<p class="meta">${block.operator}: ${block.start_n}–${block.end_n}, next ${block.next_n}</p>`).join("")}
       <p id="settings-error" class="error"></p>
     </section>`;
+  document.querySelector("#sequence").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    const body = {};
+    if (!data.file_numbers_issued) body.file_start = form.get("file_start");
+    if (!data.barcodes_issued) {
+      body.barcode_prefix = form.get("barcode_prefix");
+      body.barcode_start = form.get("barcode_start");
+    }
+    try {
+      await api("/api/settings/sequence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      settingsView();
+    } catch (err) {
+      document.querySelector("#sequence-error").textContent = err.message;
+    }
+  };
   document.querySelector("#threshold").onsubmit = async (event) => {
     event.preventDefault();
     const value = new FormData(event.target).get("confidence_threshold");

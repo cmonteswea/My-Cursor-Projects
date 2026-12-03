@@ -170,6 +170,42 @@ def test_numbers_are_unique_under_threads():
     assert sorted(found) == list(range(1, 9))
 
 
+def test_prefix_and_starts_before_first_issue():
+    use_temp_db()
+    saved = server.set_sequence(file_start=40, barcode_prefix="k", barcode_start=7)
+    assert saved["next_file"] == 40
+    assert saved["barcode_prefix"] == "K"
+    assert saved["next_barcode_value"] == "K7"
+    first = server.create_asset(payload())
+    second = server.create_asset(payload(title="Second"))
+    assert first["file_number"] == 40
+    assert first["asset_barcode"] == "K7"
+    assert first["legacy_barcodes"] == ["LEG-100"]
+    assert second["file_number"] == 41
+    assert second["asset_barcode"] == "K8"
+    rows = server.export_rows()
+    assert rows == []
+    cleared = server.review_asset(first["id"], {**payload(), "action": "accept"})
+    assert cleared["asset_barcode"] == "K7"
+    exported = server.export_rows()[0]
+    assert exported["FILE_NUMBER"] == "40"
+    assert exported["ASSET_BARCODE"] == "K7"
+    assert "LEG-100" not in json.dumps(exported)
+    try:
+        server.set_sequence(barcode_prefix="Q", barcode_start=1)
+    except ValueError as exc:
+        assert "already been issued" in str(exc)
+    else:
+        raise AssertionError("prefix change should be refused")
+    use_temp_db()
+    try:
+        server.set_sequence(barcode_prefix="K1", barcode_start=9)
+    except ValueError as exc:
+        assert "letters" in str(exc)
+    else:
+        raise AssertionError("a prefix may only be letters")
+
+
 def test_block_does_not_reuse_numbers():
     use_temp_db()
     block = server.reserve_block("Ada")

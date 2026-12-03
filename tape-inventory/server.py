@@ -109,7 +109,10 @@ def connect() -> sqlite3.Connection:
           id INTEGER PRIMARY KEY CHECK (id = 1),
           next_file INTEGER NOT NULL,
           next_barcode INTEGER NOT NULL,
-          confidence_threshold REAL
+          confidence_threshold REAL,
+          barcode_prefix TEXT NOT NULL DEFAULT '',
+          barcodes_issued INTEGER NOT NULL DEFAULT 0,
+          file_numbers_issued INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS blocks (
           id INTEGER PRIMARY KEY,
@@ -172,11 +175,29 @@ def connect() -> sqlite3.Connection:
         );
         """
     )
+    columns = {info[1] for info in conn.execute("PRAGMA table_info(counter)")}
+    for name, definition in (
+        ("barcode_prefix", "TEXT NOT NULL DEFAULT ''"),
+        ("barcodes_issued", "INTEGER NOT NULL DEFAULT 0"),
+        ("file_numbers_issued", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE counter ADD COLUMN {name} {definition}")
     row = conn.execute("SELECT id FROM counter WHERE id = 1").fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO counter (id, next_file, next_barcode, confidence_threshold) VALUES (1, 1, 1, NULL)"
+            """
+            INSERT INTO counter (
+              id, next_file, next_barcode, confidence_threshold, barcode_prefix, barcodes_issued, file_numbers_issued
+            ) VALUES (1, 1, 1, NULL, '', 0, 0)
+            """
         )
+    if conn.execute("SELECT 1 FROM assets LIMIT 1").fetchone():
+        conn.execute(
+            "UPDATE counter SET barcodes_issued = 1, file_numbers_issued = 1 WHERE id = 1"
+        )
+    if conn.execute("SELECT 1 FROM blocks LIMIT 1").fetchone():
+        conn.execute("UPDATE counter SET file_numbers_issued = 1 WHERE id = 1")
     conn.commit()
     return conn
 
@@ -331,11 +352,17 @@ def field_snapshot(payload: dict) -> dict:
     return {key: (payload.get(key) or "").strip() for key in MAPPED_FIELDS}
 
 
+def format_barcode(prefix: str, number: int) -> str:
+    return f"{prefix}{number}"
+
+
 def issue_pair(conn: sqlite3.Connection, block_id: int | None) -> tuple[int, str]:
-    counter = conn.execute("SELECT next_file, next_barcode FROM counter WHERE id = 1").fetchone()
-    barcode = str(counter["next_barcode"])
+    counter = conn.execute(
+        "SELECT next_file, next_barcode, barcode_prefix FROM counter WHERE id = 1"
+    ).fetchone()
+    barcode = format_barcode(counter["barcode_prefix"], counter["next_barcode"])
     conn.execute(
-        "UPDATE counter SET next_barcode = ? WHERE id = 1",
+        "UPDATE counter SET next_barcode = ?, barcodes_issued = 1 WHERE id = 1",
         (counter["next_barcode"] + 1,),
     )
     if block_id:
@@ -346,9 +373,13 @@ def issue_pair(conn: sqlite3.Connection, block_id: int | None) -> tuple[int, str
             raise ValueError("That reserved block is used up. Numbers left unused stay unused.")
         file_number = block["next_n"]
         conn.execute("UPDATE blocks SET next_n = ? WHERE id = ?", (file_number + 1, block_id))
+        conn.execute("UPDATE counter SET file_numbers_issued = 1 WHERE id = 1")
         return file_number, barcode
     file_number = counter["next_file"]
-    conn.execute("UPDATE counter SET next_file = ? WHERE id = 1", (file_number + 1,))
+    conn.execute(
+        "UPDATE counter SET next_file = ?, file_numbers_issued = 1 WHERE id = 1",
+        (file_number + 1,),
+    )
     return file_number, barcode
 
 
@@ -558,17 +589,70 @@ def review_asset(asset_id: str, payload: dict) -> dict:
 
 
 def settings() -> dict:
-    row = CONN.execute("SELECT next_file, next_barcode, confidence_threshold FROM counter WHERE id = 1").fetchone()
-    blocks = [
-        dict(item)
-        for item in CONN.execute("SELECT * FROM blocks ORDER BY id DESC").fetchall()
-    ]
+    row = CONN.execute(
+        """
+        SELECT next_file, next_barcode, confidence_threshold, barcode_prefix,
+               barcodes_issued, file_numbers_issued
+        FROM counter WHERE id = 1
+        """
+    ).fetchone()
+    blocks = [dict(item) for item in CONN.execute("SELECT * FROM blocks ORDER BY id DESC").fetchall()]
+    prefix = row["barcode_prefix"] or ""
     return {
         "next_file": row["next_file"],
         "next_barcode": row["next_barcode"],
+        "barcode_prefix": prefix,
+        "next_barcode_value": format_barcode(prefix, row["next_barcode"]),
+        "barcodes_issued": bool(row["barcodes_issued"]),
+        "file_numbers_issued": bool(row["file_numbers_issued"]),
         "confidence_threshold": row["confidence_threshold"],
         "blocks": blocks,
     }
+
+
+def positive_int(value, label: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a whole number.") from exc
+    if number < 1:
+        raise ValueError(f"{label} starts at 1 or higher.")
+    return number
+
+
+def set_sequence(file_start=None, barcode_prefix=None, barcode_start=None) -> dict:
+    with Tx() as conn:
+        row = conn.execute(
+            """
+            SELECT next_file, next_barcode, barcode_prefix, barcodes_issued, file_numbers_issued
+            FROM counter WHERE id = 1
+            """
+        ).fetchone()
+        next_file = row["next_file"]
+        next_barcode = row["next_barcode"]
+        prefix = row["barcode_prefix"] or ""
+        if file_start is not None and file_start != "":
+            if row["file_numbers_issued"]:
+                raise ValueError("File numbers have already been issued. The start stays where it is.")
+            next_file = positive_int(file_start, "The first file number")
+        if barcode_prefix is not None or (barcode_start is not None and barcode_start != ""):
+            if row["barcodes_issued"]:
+                raise ValueError("A barcode has already been issued. The prefix and start stay where they are.")
+            if barcode_prefix is not None:
+                prefix = str(barcode_prefix).strip().upper()
+                if prefix and not prefix.isalpha():
+                    raise ValueError("The barcode prefix is letters only.")
+            if barcode_start is not None and barcode_start != "":
+                next_barcode = positive_int(barcode_start, "The first barcode number")
+        conn.execute(
+            """
+            UPDATE counter
+            SET next_file = ?, next_barcode = ?, barcode_prefix = ?
+            WHERE id = 1
+            """,
+            (next_file, next_barcode, prefix),
+        )
+    return settings()
 
 
 def set_threshold(value) -> dict:
@@ -592,7 +676,10 @@ def reserve_block(operator: str) -> dict:
         counter = conn.execute("SELECT next_file FROM counter WHERE id = 1").fetchone()
         start = counter["next_file"]
         end = start + BLOCK_SIZE - 1
-        conn.execute("UPDATE counter SET next_file = ? WHERE id = 1", (end + 1,))
+        conn.execute(
+            "UPDATE counter SET next_file = ?, file_numbers_issued = 1 WHERE id = 1",
+            (end + 1,),
+        )
         cur = conn.execute(
             """
             INSERT INTO blocks (operator, start_n, end_n, next_n, created_at)
@@ -824,6 +911,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(review_asset(asset_id, payload))
             elif path == "/api/settings/threshold":
                 self.send_json(set_threshold(payload.get("confidence_threshold")))
+            elif path == "/api/settings/sequence":
+                self.send_json(
+                    set_sequence(
+                        payload.get("file_start"),
+                        payload.get("barcode_prefix"),
+                        payload.get("barcode_start"),
+                    )
+                )
             elif path == "/api/blocks":
                 self.send_json(reserve_block(payload.get("operator") or ""))
             else:
