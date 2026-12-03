@@ -37,7 +37,7 @@ function capture() {
   app.innerHTML = `
     <section class="card">
       <h2>Photograph an asset</h2>
-      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. It then issues one new file number and one new barcode. Set the barcode letters and the first number under Settings before the first asset. Numbers already on the asset stay beside the issued ones and stay off the MLS row.</p>
+      <p class="meta">Add as many photos as you need. The same role can be used again. The app keeps every frame. Enter the file number for this asset. The app does not assign the next integer. A barcode already on the asset is what the T row puts in ASSET_BARCODE. Other file numbers already on the asset go in COMMENTS. Settings can still set the barcode letters and the first number. That issued barcode stays on the asset and is left off the sheet.</p>
       <form id="capture">
         <div id="shots"></div>
         <p><button type="button" id="add-shot">Add another photo</button></p>
@@ -82,7 +82,12 @@ function capture() {
           ${field("Box barcode, if it is a separate box code", "box_barcode")}
         </div>
         <label>Comments from the legend <textarea name="comments"></textarea></label>
+        <label>File number
+          <input name="file_number" required>
+        </label>
+        <p class="meta">This is the FILE_NUMBER for this asset. Type it. It is not the next number in a series.</p>
         <h3>Already on the asset</h3>
+        <p class="meta">Barcodes here are written to ASSET_BARCODE. File numbers here are written to COMMENTS, after any legend comment.</p>
         <div id="legacy-files"></div>
         <p><button type="button" id="add-legacy-file">Add a legacy file number</button></p>
         <div id="legacy-codes"></div>
@@ -96,7 +101,7 @@ function capture() {
         <label class="check"><input type="checkbox" name="illegible"> Something on the legend is illegible</label>
         <label class="check"><input type="checkbox" name="disagreement"> Typed text and handwriting disagree</label>
         <p class="meta">Until a confidence threshold is saved in Settings, a machine score cannot clear this asset. It stays in the queue for a person.</p>
-        <p><button class="primary" type="submit">Save asset and issue identifiers</button></p>
+        <p><button class="primary" type="submit">Save asset</button></p>
         <p id="capture-error" class="error"></p>
       </form>
     </section>`;
@@ -174,6 +179,7 @@ function capture() {
           comments: form.get("comments"),
           filename: form.get("filename"),
           box_barcode: form.get("box_barcode"),
+          file_number: form.get("file_number"),
           machine_confidence: form.get("machine_confidence"),
           illegible: form.get("illegible") === "on",
           disagreement: form.get("disagreement") === "on",
@@ -295,7 +301,7 @@ function queueCard(asset) {
     <div>
       <span class="pill ${state}">${asset.review_state}</span>
       <strong> ${asset.title || "Untitled"} </strong>
-      <div class="meta">File ${asset.file_number} · barcode ${asset.asset_barcode} · ${asset.photos.length} photo${asset.photos.length === 1 ? "" : "s"} ${(asset.matches || []).some((item) => item.status === "pending") ? '<span class="pill wait">Possible match</span>' : ""}</div>
+      <div class="meta">File ${escapeText(asset.file_number)} · ASSET_BARCODE ${escapeText(sheetBarcode(asset))} · ${asset.photos.length} photo${asset.photos.length === 1 ? "" : "s"} ${(asset.matches || []).some((item) => item.status === "pending") ? '<span class="pill wait">Possible match</span>' : ""}</div>
     </div>
     <a class="button" href="#/asset/${asset.id}">Open</a>
   </article>`;
@@ -306,10 +312,11 @@ async function review(id) {
   app.innerHTML = `
     <section class="card">
       <div class="ids">
-        <div class="id"><span class="meta">Primary file number</span><strong>${asset.file_number}</strong></div>
-        <div class="id"><span class="meta">Primary barcode</span><strong>${asset.asset_barcode}</strong></div>
+        <div class="id"><span class="meta">FILE_NUMBER</span><strong>${escapeText(asset.file_number)}</strong></div>
+        <div class="id"><span class="meta">ASSET_BARCODE</span><strong>${escapeText(sheetBarcode(asset))}</strong></div>
+        <div class="id"><span class="meta">Issued barcode, not on the sheet</span><strong>${escapeText(asset.issued_barcode)}</strong></div>
       </div>
-      <p class="meta">These issued values are what the MLS T row will use. Legacy values stay on this asset and are not written into those columns.</p>
+      <p class="meta">The T row uses the file number entered for this asset. ASSET_BARCODE is the barcode already on the asset. COMMENTS on that row is ${escapeText(asset.sheet_comments || "empty")}. The issued barcode stays here and is not written to a column.</p>
       <p><span class="pill ${asset.export_ready ? "ok" : "wait"}">${asset.export_ready ? "Cleared for export" : "In the queue"}</span>
       ${asset.machine_confidence === null ? "" : `<span class="pill">machine ${asset.machine_confidence}</span>`}</p>
       <div class="gallery">${asset.photos.map((photo) => `<figure><img src="${photo.url}" alt="${photo.role}"><figcaption class="meta">${photo.role} ${photo.ordinal}</figcaption></figure>`).join("")}</div>
@@ -332,6 +339,7 @@ async function review(id) {
               ${["media_carrier", "finished_good", "carton", "unknown"].map((kind) => `<option ${kind === asset.asset_kind ? "selected" : ""}>${kind}</option>`).join("")}
             </select>
           </label>
+          ${reviewField("File number", "file_number", asset.file_number)}
           ${reviewField("Title", "title", asset.title)}
           ${reviewField("Artist", "artist", asset.artist)}
           ${reviewField("Date as written", "rel_rec_date", asset.rel_rec_date)}
@@ -352,10 +360,12 @@ async function review(id) {
           ${reviewField("Box barcode", "box_barcode", asset.box_barcode)}
         </div>
         <label>Comments <textarea name="comments">${escapeText(asset.comments || "")}</textarea></label>
-        <h3>Legacy file numbers</h3>
+        <h3>File numbers already on the asset</h3>
+        <p class="meta">These go in COMMENTS. They are not FILE_NUMBER.</p>
         <div id="legacy-files">${(asset.legacy_file_numbers || []).map((value) => `<input class="legacy" value="${escapeAttr(value)}">`).join("")}</div>
         <p><button type="button" id="add-legacy-file">Add a legacy file number</button></p>
-        <h3>Legacy barcodes</h3>
+        <h3>Barcodes already on the asset</h3>
+        <p class="meta">These go in ASSET_BARCODE.</p>
         <div id="legacy-codes">${(asset.legacy_barcodes || []).map((value) => `<input class="legacy" value="${escapeAttr(value)}">`).join("")}</div>
         <p><button type="button" id="add-legacy-code">Add a legacy barcode</button></p>
         <h3>Recordings on the legend</h3>
@@ -456,6 +466,7 @@ async function review(id) {
           location: form.get("location"),
           repertoire_id: form.get("repertoire_id"),
           comments: form.get("comments"),
+          file_number: form.get("file_number"),
           filename: form.get("filename"),
           box_barcode: form.get("box_barcode"),
           illegible: form.get("illegible") === "on",
@@ -507,23 +518,24 @@ async function exportView() {
       <h2>MLS workbook</h2>
       <p class="meta">Sheet1, columns A–AK. One T row per cleared asset. An R row only when that legend lists a recording. ${waiting.length} asset${waiting.length === 1 ? "" : "s"} stay in the queue and out of the file.</p>
       <p><a class="button primary" href="/api/export.xlsx">Download mls-upload.xlsx</a></p>
-      ${ready.map((asset) => `<p><strong>${asset.title || "Untitled"}</strong> <span class="meta">T row · file ${asset.file_number} · barcode ${asset.asset_barcode}${asset.recordings.length ? ` · ${asset.recordings.length} R row${asset.recordings.length === 1 ? "" : "s"}` : ""}</span></p>`).join("") || "<p>No cleared assets yet.</p>"}
+      ${ready.map((asset) => `<p><strong>${escapeText(asset.title || "Untitled")}</strong> <span class="meta">T row · FILE_NUMBER ${escapeText(asset.file_number)} · ASSET_BARCODE ${escapeText(sheetBarcode(asset))}${asset.recordings.length ? ` · ${asset.recordings.length} R row${asset.recordings.length === 1 ? "" : "s"}` : ""}</span></p>`).join("") || "<p>No cleared assets yet.</p>"}
     </section>`;
+}
+
+function sheetBarcode(asset) {
+  const codes = asset.legacy_barcodes || [];
+  return codes.length ? codes.join(", ") : "none on the asset";
 }
 
 async function settingsView() {
   const data = await api("/api/settings");
-  const fileLocked = data.file_numbers_issued ? "disabled" : "";
   const barcodeLocked = data.barcodes_issued ? "disabled" : "";
   app.innerHTML = `
     <section class="card">
-      <h2>File numbers and barcodes</h2>
-      <p class="meta">Set these before the first one is issued. File numbers are plain integers, with no letters. Barcodes are the letters plus the number, then the number goes up by 1. An issued barcode is never reused. It is the primary ASSET_BARCODE. A barcode already on the asset stays legacy.</p>
+      <h2>Barcode prefix</h2>
+      <p class="meta">Before the first barcode is issued, set the letters and the first number. The issued value is the letters plus that number, and the number then increases by 1. An issued barcode is never reused. It is kept on the asset and is not written to the workbook. ASSET_BARCODE is a barcode already on the asset. File numbers are typed on each asset. There is no file-number counter.</p>
       <form id="sequence">
         <div class="grid">
-          <label>First file number
-            <input name="file_start" inputmode="numeric" value="${data.next_file}" ${fileLocked}>
-          </label>
           <label>Barcode letters
             <input name="barcode_prefix" value="${escapeAttr(data.barcode_prefix || "")}" maxlength="12" placeholder="K" ${barcodeLocked}>
           </label>
@@ -531,9 +543,9 @@ async function settingsView() {
             <input name="barcode_start" inputmode="numeric" value="${data.next_barcode}" ${barcodeLocked}>
           </label>
         </div>
-        <p class="meta">Next file number: ${data.next_file}. Next barcode: ${data.next_barcode_value}.</p>
-        ${data.file_numbers_issued && data.barcodes_issued ? "<p class=\"meta\">Both sequences have started, so these stay as they are.</p>" : ""}
-        <button class="primary" type="submit">Save starts</button>
+        <p class="meta">Next issued barcode: ${data.next_barcode_value}. It stays off the sheet.</p>
+        ${data.barcodes_issued ? "<p class=\"meta\">A barcode has been issued, so the prefix and start stay as they are.</p>" : ""}
+        <button class="primary" type="submit">Save barcode start</button>
       </form>
       <p id="sequence-error" class="error"></p>
     </section>
@@ -544,22 +556,12 @@ async function settingsView() {
         <label>Threshold from 0 to 1 <input name="confidence_threshold" value="${data.confidence_threshold ?? ""}" placeholder="not set"></label>
         <button class="primary" type="submit">Save threshold</button>
       </form>
-    </section>
-    <section class="card">
-      <h2>Reserve a block of 20</h2>
-      <p class="meta">One transaction takes the next 20 file numbers for an operator who will be away from the counter. Unused numbers in the block are not given out again.</p>
-      <form id="block" class="row">
-        <label>Operator <input name="operator" required></label>
-        <button type="submit">Reserve</button>
-      </form>
-      ${(data.blocks || []).map((block) => `<p class="meta">${block.operator}: ${block.start_n}–${block.end_n}, next ${block.next_n}</p>`).join("")}
       <p id="settings-error" class="error"></p>
     </section>`;
   document.querySelector("#sequence").onsubmit = async (event) => {
     event.preventDefault();
     const form = new FormData(event.target);
     const body = {};
-    if (!data.file_numbers_issued) body.file_start = form.get("file_start");
     if (!data.barcodes_issued) {
       body.barcode_prefix = form.get("barcode_prefix");
       body.barcode_start = form.get("barcode_start");
@@ -588,15 +590,6 @@ async function settingsView() {
     } catch (err) {
       document.querySelector("#settings-error").textContent = err.message;
     }
-  };
-  document.querySelector("#block").onsubmit = async (event) => {
-    event.preventDefault();
-    await api("/api/blocks", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ operator: new FormData(event.target).get("operator") }),
-    });
-    settingsView();
   };
 }
 

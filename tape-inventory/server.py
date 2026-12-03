@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Tape inventory web app.
 
-Capture photos, issue one primary FILE_NUMBER and one primary barcode per
-asset, keep legacy numbers beside them, review the queue, and export a
-Master Library Search workbook. Airtable is not used.
+Capture photos, take the file number a person enters, keep barcodes already
+on the asset as ASSET_BARCODE, and export a Master Library Search workbook.
+A new barcode is still issued and stored on the asset. It is not a sheet
+column. Airtable is not used.
 """
 
 from __future__ import annotations
@@ -95,11 +96,8 @@ MAPPED_FIELDS = [
     "box_barcode",
 ]
 
-BLOCK_SIZE = 20
-
-
 def now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="microseconds")
 
 
 def connect() -> sqlite3.Connection:
@@ -131,7 +129,7 @@ def connect() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS assets (
           id TEXT PRIMARY KEY,
           created_at TEXT NOT NULL,
-          file_number INTEGER NOT NULL UNIQUE,
+          file_number TEXT NOT NULL,
           asset_barcode TEXT NOT NULL,
           legacy_file_numbers TEXT NOT NULL,
           legacy_barcodes TEXT NOT NULL,
@@ -218,6 +216,8 @@ def connect() -> sqlite3.Connection:
     ):
         if name not in asset_columns:
             conn.execute(f"ALTER TABLE assets ADD COLUMN {name} {definition}")
+    if file_number_needs_rebuild(conn):
+        rebuild_assets(conn)
     row = conn.execute("SELECT id FROM counter WHERE id = 1").fetchone()
     if row is None:
         conn.execute(
@@ -228,13 +228,89 @@ def connect() -> sqlite3.Connection:
             """
         )
     if conn.execute("SELECT 1 FROM assets LIMIT 1").fetchone():
-        conn.execute(
-            "UPDATE counter SET barcodes_issued = 1, file_numbers_issued = 1 WHERE id = 1"
-        )
-    if conn.execute("SELECT 1 FROM blocks LIMIT 1").fetchone():
-        conn.execute("UPDATE counter SET file_numbers_issued = 1 WHERE id = 1")
+        conn.execute("UPDATE counter SET barcodes_issued = 1 WHERE id = 1")
     conn.commit()
     return conn
+
+
+def file_number_needs_rebuild(conn: sqlite3.Connection) -> bool:
+    declared = ""
+    for col in conn.execute("PRAGMA table_info(assets)"):
+        if col["name"] == "file_number":
+            declared = (col["type"] or "").upper()
+    if declared != "TEXT":
+        return True
+    for index in conn.execute("PRAGMA index_list(assets)"):
+        if not index["unique"]:
+            continue
+        info = conn.execute(f"PRAGMA index_info('{index['name']}')").fetchall()
+        if [row["name"] for row in info] == ["file_number"]:
+            return True
+    return False
+
+
+def rebuild_assets(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("DROP TABLE IF EXISTS assets_next")
+    conn.executescript(
+        """
+        CREATE TABLE assets_next (
+          id TEXT PRIMARY KEY,
+          created_at TEXT NOT NULL,
+          file_number TEXT NOT NULL,
+          asset_barcode TEXT NOT NULL,
+          legacy_file_numbers TEXT NOT NULL,
+          legacy_barcodes TEXT NOT NULL,
+          asset_kind TEXT NOT NULL,
+          pallet_id TEXT,
+          layer TEXT,
+          position TEXT,
+          review_state TEXT NOT NULL,
+          in_question INTEGER NOT NULL,
+          illegible INTEGER NOT NULL,
+          disagreement INTEGER NOT NULL,
+          needs_recapture INTEGER NOT NULL,
+          machine_confidence REAL,
+          machine_cleared INTEGER NOT NULL,
+          title TEXT,
+          artist TEXT,
+          rel_rec_date TEXT,
+          duration TEXT,
+          speed TEXT,
+          channel TEXT,
+          format TEXT,
+          label TEXT,
+          studio TEXT,
+          producer TEXT,
+          engineer TEXT,
+          content_type_code TEXT,
+          upc TEXT,
+          isrc TEXT,
+          location TEXT,
+          repertoire_id TEXT,
+          comments TEXT,
+          filename TEXT,
+          box_barcode TEXT,
+          recordings_json TEXT NOT NULL,
+          original_json TEXT NOT NULL,
+          known_tracks_json TEXT NOT NULL DEFAULT '[]',
+          missing_titles_json TEXT NOT NULL DEFAULT '[]',
+          suggestions_json TEXT NOT NULL DEFAULT '[]',
+          lookup_source TEXT,
+          lookup_url TEXT,
+          reviewer TEXT,
+          reviewed_at TEXT
+        );
+        """
+    )
+    old_cols = {col["name"] for col in conn.execute("PRAGMA table_info(assets)")}
+    new_cols = [col["name"] for col in conn.execute("PRAGMA table_info(assets_next)")]
+    shared = [name for name in new_cols if name in old_cols]
+    listed = ", ".join(shared)
+    conn.execute(f"INSERT INTO assets_next ({listed}) SELECT {listed} FROM assets")
+    conn.execute("DROP TABLE assets")
+    conn.execute("ALTER TABLE assets_next RENAME TO assets")
+    conn.execute("PRAGMA foreign_keys=ON")
 
 
 CONN = connect()
@@ -271,8 +347,12 @@ def clean_list(values) -> list[str]:
 
 def asset_dict(row: sqlite3.Row, photos: list[dict] | None = None) -> dict:
     data = {key: row[key] for key in row.keys()}
+    data["file_number"] = str(data["file_number"])
     data["legacy_file_numbers"] = json.loads(data["legacy_file_numbers"])
     data["legacy_barcodes"] = json.loads(data["legacy_barcodes"])
+    data["issued_barcode"] = data["asset_barcode"]
+    data["sheet_barcode"] = ", ".join(data["legacy_barcodes"])
+    data["sheet_comments"] = t_row_comments(data.get("comments") or "", data["legacy_file_numbers"])
     data["recordings"] = json.loads(data["recordings_json"])
     data["known_tracks"] = json.loads(data.get("known_tracks_json") or "[]")
     data["missing_titles"] = json.loads(data.get("missing_titles_json") or "[]")
@@ -395,31 +475,37 @@ def format_barcode(prefix: str, number: int) -> str:
     return f"{prefix}{number}"
 
 
-def issue_pair(conn: sqlite3.Connection, block_id: int | None) -> tuple[int, str]:
+def given_file_number(payload: dict) -> str:
+    value = str(payload.get("file_number") or "").strip()
+    if not value:
+        raise ValueError("Enter a file number for this asset.")
+    return value
+
+
+def t_row_comments(comments: str, legacy_file_numbers: list[str]) -> str:
+    note = (comments or "").strip()
+    legacy = ", ".join(legacy_file_numbers)
+    if note and legacy:
+        return f"{note}; {legacy}"
+    return note or legacy
+
+
+def issue_barcode(conn: sqlite3.Connection) -> str:
     counter = conn.execute(
-        "SELECT next_file, next_barcode, barcode_prefix FROM counter WHERE id = 1"
+        "SELECT next_barcode, barcode_prefix FROM counter WHERE id = 1"
     ).fetchone()
     barcode = format_barcode(counter["barcode_prefix"], counter["next_barcode"])
     conn.execute(
         "UPDATE counter SET next_barcode = ?, barcodes_issued = 1 WHERE id = 1",
         (counter["next_barcode"] + 1,),
     )
-    if block_id:
-        block = conn.execute("SELECT * FROM blocks WHERE id = ?", (block_id,)).fetchone()
-        if block is None:
-            raise ValueError("That reserved block does not exist.")
-        if block["next_n"] > block["end_n"]:
-            raise ValueError("That reserved block is used up. Numbers left unused stay unused.")
-        file_number = block["next_n"]
-        conn.execute("UPDATE blocks SET next_n = ? WHERE id = ?", (file_number + 1, block_id))
-        conn.execute("UPDATE counter SET file_numbers_issued = 1 WHERE id = 1")
-        return file_number, barcode
-    file_number = counter["next_file"]
-    conn.execute(
-        "UPDATE counter SET next_file = ?, file_numbers_issued = 1 WHERE id = 1",
-        (file_number + 1,),
-    )
-    return file_number, barcode
+    return barcode
+
+
+def saved_before(left: sqlite3.Row, right: sqlite3.Row) -> bool:
+    if left["created_at"] != right["created_at"]:
+        return left["created_at"] < right["created_at"]
+    return left["id"] < right["id"]
 
 
 CATALOG_UA = "TapeInventory/1.0 (https://github.com/cmonteswea/My-Cursor-Projects)"
@@ -676,7 +762,7 @@ def link_matches(asset_id: str) -> None:
             return
         others = conn.execute("SELECT * FROM assets WHERE id != ?", (asset_id,)).fetchall()
         for other in others:
-            earlier, later = (me, other) if me["file_number"] < other["file_number"] else (other, me)
+            earlier, later = (me, other) if saved_before(me, other) else (other, me)
             missing = json.loads(earlier["missing_titles_json"] or "[]")
             carried = carried_norms(later)
             overlap = []
@@ -838,9 +924,9 @@ def create_asset(payload: dict) -> dict:
         )
     snapshot = field_snapshot(payload)
     asset_id = uuid.uuid4().hex
-    block_id = payload.get("block_id") or None
+    file_number = given_file_number(payload)
     with Tx() as conn:
-        file_number, barcode = issue_pair(conn, int(block_id) if block_id else None)
+        barcode = issue_barcode(conn)
         conn.execute(
             """
             INSERT INTO assets (
@@ -908,7 +994,7 @@ def get_asset(asset_id: str) -> dict:
 
 
 def list_assets() -> list[dict]:
-    rows = CONN.execute("SELECT * FROM assets ORDER BY file_number").fetchall()
+    rows = CONN.execute("SELECT * FROM assets ORDER BY created_at, id").fetchall()
     return [asset_dict(row) for row in rows]
 
 
@@ -944,11 +1030,19 @@ def review_asset(asset_id: str, payload: dict) -> dict:
         else:
             recordings = json.loads(row["recordings_json"])
         kind = (payload.get("asset_kind") or row["asset_kind"]).strip() or "unknown"
+        file_number = str(row["file_number"])
+        if "file_number" in payload:
+            file_number = given_file_number(payload)
         illegible = bool(payload.get("illegible"))
         disagreement = bool(payload.get("disagreement"))
         needs_recapture = action == "recapture" or bool(payload.get("needs_recapture"))
         original = json.loads(row["original_json"])
-        changed = snapshot != original or json.loads(row["recordings_json"]) != recordings or kind != row["asset_kind"]
+        changed = (
+            snapshot != original
+            or json.loads(row["recordings_json"]) != recordings
+            or kind != row["asset_kind"]
+            or file_number != str(row["file_number"])
+        )
         if action == "recapture":
             state = "needs_recapture"
             in_question = 1
@@ -969,7 +1063,7 @@ def review_asset(asset_id: str, payload: dict) -> dict:
         conn.execute(
             """
             UPDATE assets SET
-              asset_kind = ?, review_state = ?, in_question = ?, illegible = ?, disagreement = ?,
+              file_number = ?, asset_kind = ?, review_state = ?, in_question = ?, illegible = ?, disagreement = ?,
               needs_recapture = ?, machine_cleared = 0, title = ?, artist = ?, rel_rec_date = ?,
               duration = ?, speed = ?, channel = ?, format = ?, label = ?, studio = ?, producer = ?,
               engineer = ?, content_type_code = ?, upc = ?, isrc = ?, location = ?, repertoire_id = ?,
@@ -978,6 +1072,7 @@ def review_asset(asset_id: str, payload: dict) -> dict:
             WHERE id = ?
             """,
             (
+                file_number,
                 kind,
                 state,
                 in_question,
@@ -1011,7 +1106,7 @@ def review_asset(asset_id: str, payload: dict) -> dict:
                 asset_id,
             ),
         )
-        # Issued identifiers never change during review.
+        # The issued barcode is not changed during review.
         if state == "pending":
             maybe_machine_clear(asset_id)
     refresh_release(asset_id)
@@ -1021,22 +1116,17 @@ def review_asset(asset_id: str, payload: dict) -> dict:
 def settings() -> dict:
     row = CONN.execute(
         """
-        SELECT next_file, next_barcode, confidence_threshold, barcode_prefix,
-               barcodes_issued, file_numbers_issued
+        SELECT next_barcode, confidence_threshold, barcode_prefix, barcodes_issued
         FROM counter WHERE id = 1
         """
     ).fetchone()
-    blocks = [dict(item) for item in CONN.execute("SELECT * FROM blocks ORDER BY id DESC").fetchall()]
     prefix = row["barcode_prefix"] or ""
     return {
-        "next_file": row["next_file"],
         "next_barcode": row["next_barcode"],
         "barcode_prefix": prefix,
         "next_barcode_value": format_barcode(prefix, row["next_barcode"]),
         "barcodes_issued": bool(row["barcodes_issued"]),
-        "file_numbers_issued": bool(row["file_numbers_issued"]),
         "confidence_threshold": row["confidence_threshold"],
-        "blocks": blocks,
     }
 
 
@@ -1050,21 +1140,13 @@ def positive_int(value, label: str) -> int:
     return number
 
 
-def set_sequence(file_start=None, barcode_prefix=None, barcode_start=None) -> dict:
+def set_sequence(barcode_prefix=None, barcode_start=None) -> dict:
     with Tx() as conn:
         row = conn.execute(
-            """
-            SELECT next_file, next_barcode, barcode_prefix, barcodes_issued, file_numbers_issued
-            FROM counter WHERE id = 1
-            """
+            "SELECT next_barcode, barcode_prefix, barcodes_issued FROM counter WHERE id = 1"
         ).fetchone()
-        next_file = row["next_file"]
         next_barcode = row["next_barcode"]
         prefix = row["barcode_prefix"] or ""
-        if file_start is not None and file_start != "":
-            if row["file_numbers_issued"]:
-                raise ValueError("File numbers have already been issued. The start stays where it is.")
-            next_file = positive_int(file_start, "The first file number")
         if barcode_prefix is not None or (barcode_start is not None and barcode_start != ""):
             if row["barcodes_issued"]:
                 raise ValueError("A barcode has already been issued. The prefix and start stay where they are.")
@@ -1075,12 +1157,8 @@ def set_sequence(file_start=None, barcode_prefix=None, barcode_start=None) -> di
             if barcode_start is not None and barcode_start != "":
                 next_barcode = positive_int(barcode_start, "The first barcode number")
         conn.execute(
-            """
-            UPDATE counter
-            SET next_file = ?, next_barcode = ?, barcode_prefix = ?
-            WHERE id = 1
-            """,
-            (next_file, next_barcode, prefix),
+            "UPDATE counter SET next_barcode = ?, barcode_prefix = ? WHERE id = 1",
+            (next_barcode, prefix),
         )
     return settings()
 
@@ -1098,28 +1176,6 @@ def set_threshold(value) -> dict:
         for item in pending:
             maybe_machine_clear(item["id"])
     return settings()
-
-
-def reserve_block(operator: str) -> dict:
-    operator = operator.strip() or "operator"
-    with Tx() as conn:
-        counter = conn.execute("SELECT next_file FROM counter WHERE id = 1").fetchone()
-        start = counter["next_file"]
-        end = start + BLOCK_SIZE - 1
-        conn.execute(
-            "UPDATE counter SET next_file = ?, file_numbers_issued = 1 WHERE id = 1",
-            (end + 1,),
-        )
-        cur = conn.execute(
-            """
-            INSERT INTO blocks (operator, start_n, end_n, next_n, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (operator, start, end, start, now_iso()),
-        )
-        block_id = cur.lastrowid
-    row = CONN.execute("SELECT * FROM blocks WHERE id = ?", (block_id,)).fetchone()
-    return dict(row)
 
 
 def cleared_assets() -> list[dict]:
@@ -1140,9 +1196,9 @@ def t_row(asset: dict) -> dict[str, str]:
     row["CHANNEL"] = asset["channel"] or ""
     row["FORMAT"] = asset["format"] or ""
     row["DURATION"] = asset["duration"] or ""
-    row["COMMENTS"] = asset["comments"] or ""
+    row["COMMENTS"] = t_row_comments(asset.get("comments") or "", asset["legacy_file_numbers"])
     row["FILE_NUMBER"] = str(asset["file_number"])
-    row["ASSET_BARCODE"] = asset["asset_barcode"]
+    row["ASSET_BARCODE"] = ", ".join(asset["legacy_barcodes"])
     row["BOX_BARCODE"] = asset["box_barcode"] or ""
     row["LOCATION"] = asset["location"] or ""
     row["REL_REC_DATE"] = asset["rel_rec_date"] or ""
@@ -1349,13 +1405,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/settings/sequence":
                 self.send_json(
                     set_sequence(
-                        payload.get("file_start"),
-                        payload.get("barcode_prefix"),
-                        payload.get("barcode_start"),
+                        barcode_prefix=payload.get("barcode_prefix"),
+                        barcode_start=payload.get("barcode_start"),
                     )
                 )
-            elif path == "/api/blocks":
-                self.send_json(reserve_block(payload.get("operator") or ""))
             else:
                 self.send_error(404)
         except KeyError:

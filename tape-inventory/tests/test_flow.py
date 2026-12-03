@@ -41,6 +41,7 @@ def payload(**extra):
         "asset_kind": "media_carrier",
         "title": "Night Take",
         "artist": "House Band",
+        "file_number": "FN-1",
         "legacy_file_numbers": ["OLD-44"],
         "legacy_barcodes": ["LEG-100", "LEG-100"],
         "machine_confidence": 0.99,
@@ -77,19 +78,20 @@ def headers_of(rows):
 
 def test_issue_keep_legacy_and_photos():
     use_temp_db()
-    first = server.create_asset(payload())
-    second = server.create_asset(payload(title="Second", legacy_file_numbers=["OLD-45"], legacy_barcodes=[]))
-    assert first["file_number"] == 1
-    assert first["asset_barcode"] == "1"
-    assert second["file_number"] == 2
-    assert second["asset_barcode"] == "2"
+    first = server.create_asset(payload(file_number="FN-1"))
+    second = server.create_asset(payload(title="Second", file_number="FN-2", legacy_file_numbers=["OLD-45"], legacy_barcodes=[]))
+    assert first["file_number"] == "FN-1"
+    assert first["issued_barcode"] == "1"
+    assert second["file_number"] == "FN-2"
+    assert second["issued_barcode"] == "2"
+    assert second["sheet_barcode"] == ""
     assert first["legacy_file_numbers"] == ["OLD-44"]
     assert first["legacy_barcodes"] == ["LEG-100"]
     assert len(first["photos"]) == 3
     assert [item["role"] for item in first["photos"]].count("legend") == 2
     again = server.add_photos(first["id"], [photo("barcode", "d.jpg"), photo("legend", "e.jpg")])
-    assert again["file_number"] == 1
-    assert again["asset_barcode"] == "1"
+    assert again["file_number"] == "FN-1"
+    assert again["issued_barcode"] == "1"
     assert len(again["photos"]) == 5
     assert not first["export_ready"]
 
@@ -105,21 +107,24 @@ def test_machine_score_cannot_clear_without_threshold():
 
 def test_person_clears_one_t_row_with_issued_ids():
     use_temp_db()
-    asset = server.create_asset(payload(recordings=[{"title": "Side B", "isrc": "", "comments": "live"}]))
-    cleared = server.review_asset(asset["id"], {**payload(), "action": "accept", "reviewer": "Ada"})
+    asset = server.create_asset(
+        payload(comments="box note", recordings=[{"title": "Side B", "isrc": "", "comments": "live"}])
+    )
+    cleared = server.review_asset(asset["id"], {**payload(comments="box note"), "action": "accept", "reviewer": "Ada"})
     assert cleared["review_state"] == "accepted"
     assert cleared["export_ready"] is True
     rows = server.export_rows()
     assert [row["TAPE_REC_FLAG"] for row in rows] == ["T", "R"]
-    assert rows[0]["FILE_NUMBER"] == "1"
-    assert rows[0]["ASSET_BARCODE"] == "1"
+    assert rows[0]["FILE_NUMBER"] == "FN-1"
+    assert rows[0]["ASSET_BARCODE"] == "LEG-100"
+    assert rows[0]["COMMENTS"] == "box note; OLD-44"
     assert rows[0]["TITLE"] == "Night Take"
     assert rows[1]["TITLE"] == "Side B"
-    assert rows[1]["FILE_NUMBER"] == "1"
+    assert rows[1]["FILE_NUMBER"] == "FN-1"
     assert rows[1]["ASSET_BARCODE"] == ""
-    flat = json.dumps(rows)
-    assert "OLD-44" not in flat
-    assert "LEG-100" not in flat
+    assert rows[1]["COMMENTS"] == "live"
+    assert cleared["issued_barcode"] not in rows[0].values()
+    assert cleared["issued_barcode"] not in rows[1].values()
     blob = server.workbook_bytes(rows)
     name, sheet = sheet_rows(blob)
     assert name == "Sheet1"
@@ -155,43 +160,61 @@ def test_threshold_can_clear_and_question_cannot():
     assert flags == ["Clean"]
 
 
-def test_numbers_are_unique_under_threads():
+def test_file_number_is_entered_not_issued():
+    use_temp_db()
+    try:
+        server.create_asset(payload(file_number="  "))
+    except ValueError as exc:
+        assert "file number" in str(exc).lower()
+    else:
+        raise AssertionError("a blank file number should be refused")
+    first = server.create_asset(payload(file_number="FN-9"))
+    second = server.create_asset(payload(file_number="FN-9", title="Second"))
+    assert first["file_number"] == "FN-9"
+    assert second["file_number"] == "FN-9"
+    assert first["issued_barcode"] == "1"
+    assert second["issued_barcode"] == "2"
+
+
+def test_issued_barcodes_are_unique_under_threads():
     use_temp_db()
     found = []
 
-    def work():
-        asset = server.create_asset(payload(title="Race"))
-        found.append(asset["file_number"])
+    def work(number):
+        asset = server.create_asset(payload(title="Race", file_number=f"T-{number}"))
+        found.append((asset["file_number"], asset["issued_barcode"]))
 
-    threads = [threading.Thread(target=work) for _ in range(8)]
+    threads = [threading.Thread(target=work, args=(number,)) for number in range(8)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert sorted(found) == list(range(1, 9))
+    assert sorted(item[0] for item in found) == [f"T-{number}" for number in range(8)]
+    assert sorted(item[1] for item in found) == [str(number) for number in range(1, 9)]
 
 
 def test_prefix_and_starts_before_first_issue():
     use_temp_db()
-    saved = server.set_sequence(file_start=40, barcode_prefix="k", barcode_start=7)
-    assert saved["next_file"] == 40
+    saved = server.set_sequence(barcode_prefix="k", barcode_start=7)
     assert saved["barcode_prefix"] == "K"
     assert saved["next_barcode_value"] == "K7"
-    first = server.create_asset(payload())
-    second = server.create_asset(payload(title="Second"))
-    assert first["file_number"] == 40
-    assert first["asset_barcode"] == "K7"
-    assert first["legacy_barcodes"] == ["LEG-100"]
-    assert second["file_number"] == 41
-    assert second["asset_barcode"] == "K8"
+    assert "next_file" not in saved
+    first = server.create_asset(payload(file_number="FN-40", legacy_barcodes=["LEG-100", "LEG-200"]))
+    second = server.create_asset(payload(title="Second", file_number="FN-41", legacy_barcodes=[]))
+    assert first["file_number"] == "FN-40"
+    assert first["issued_barcode"] == "K7"
+    assert first["sheet_barcode"] == "LEG-100, LEG-200"
+    assert second["file_number"] == "FN-41"
+    assert second["issued_barcode"] == "K8"
     rows = server.export_rows()
     assert rows == []
-    cleared = server.review_asset(first["id"], {**payload(), "action": "accept"})
-    assert cleared["asset_barcode"] == "K7"
+    cleared = server.review_asset(first["id"], {**payload(file_number="FN-40", legacy_barcodes=["LEG-100", "LEG-200"]), "action": "accept"})
+    assert cleared["issued_barcode"] == "K7"
     exported = server.export_rows()[0]
-    assert exported["FILE_NUMBER"] == "40"
-    assert exported["ASSET_BARCODE"] == "K7"
-    assert "LEG-100" not in json.dumps(exported)
+    assert exported["FILE_NUMBER"] == "FN-40"
+    assert exported["ASSET_BARCODE"] == "LEG-100, LEG-200"
+    assert exported["COMMENTS"] == "OLD-44"
+    assert "K7" not in exported.values()
     try:
         server.set_sequence(barcode_prefix="Q", barcode_start=1)
     except ValueError as exc:
@@ -255,7 +278,7 @@ def test_suggestions_stay_beside_the_legend_until_accepted():
     with_track = server.decide_suggestion(first["id"], track_index, "accept")
     assert [item["title"] for item in with_track["recordings"]] == ["Night Take", "Road Trippin"]
     assert with_track["missing_titles"] == ["From the Ground Up"]
-    second = server.create_asset(payload(title="From the Ground Up", recordings=[]))
+    second = server.create_asset(payload(title="From the Ground Up", file_number="FN-2", recordings=[]))
     pending = [item for item in second["matches"] if item["status"] == "pending"]
     assert len(pending) == 1
     assert pending[0]["earlier_id"] == first["id"]
@@ -274,23 +297,16 @@ def test_suggestions_stay_beside_the_legend_until_accepted():
     use_temp_db()
     server.lookup_release = catalog_release
     earlier = server.create_asset(payload(recordings=[]))
-    later = server.create_asset(payload(title="Road Trippin", recordings=[]))
+    later = server.create_asset(payload(title="Road Trippin", file_number="FN-2", recordings=[]))
     match = [item for item in later["matches"] if item["status"] == "pending"][0]
     server.decide_match(match["id"], "dismiss")
-    saved = server.review_asset(later["id"], {**payload(title="Road Trippin", recordings=[]), "action": "question"})
+    saved = server.review_asset(
+        later["id"],
+        {**payload(title="Road Trippin", file_number="FN-2", recordings=[]), "action": "question"},
+    )
     assert not [item for item in saved["matches"] if item["status"] == "pending"]
     assert any(item["status"] == "dismissed" for item in saved["matches"])
     assert earlier["file_number"] != later["file_number"]
-
-
-def test_block_does_not_reuse_numbers():
-    use_temp_db()
-    block = server.reserve_block("Ada")
-    assert block["start_n"] == 1 and block["end_n"] == 20
-    asset = server.create_asset(payload(block_id=block["id"]))
-    other = server.create_asset(payload())
-    assert asset["file_number"] == 1
-    assert other["file_number"] == 21
 
 
 if __name__ == "__main__":
@@ -299,7 +315,8 @@ if __name__ == "__main__":
     test_person_clears_one_t_row_with_issued_ids()
     test_correction_and_queue_hold()
     test_threshold_can_clear_and_question_cannot()
-    test_numbers_are_unique_under_threads()
+    test_file_number_is_entered_not_issued()
+    test_issued_barcodes_are_unique_under_threads()
+    test_prefix_and_starts_before_first_issue()
     test_suggestions_stay_beside_the_legend_until_accepted()
-    test_block_does_not_reuse_numbers()
     print("ok")
