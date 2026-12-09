@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from mls_pdf.fields import MISSING, mls_fields
-from mls_pdf.mapping import map_document
+from mls_pdf.mapping import combine_packets, map_document
 from mls_pdf.read import MAX_OBJECT_READ, BoundedBinary, PdfLimitError, parse_tracks, read_stream
 from mls_pdf.render import to_json, to_markdown
 
@@ -24,21 +24,46 @@ SAMPLE = Path("/cursor/stores/self/uploads/e5e1b070-73ab-451e-bb38-1716290101b9.
 
 def classic_pdf(lines: list[str]) -> bytes:
     """One-page PDF with a real xref table, so the parser does not rebuild it."""
-    commands = ["BT", "/F1 12 Tf", "72 700 Td"]
-    for index, line in enumerate(lines):
-        if index:
-            commands.append("0 -16 Td")
-        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-        commands.append(f"({escaped}) Tj")
-    commands.append("ET")
-    stream = ("\n".join(commands) + "\n").encode("latin-1")
-    objects = [
+    return multipage_pdf([lines])
+
+
+def multipage_pdf(page_lines: list[list[str]], extra_stream: bytes = b"") -> bytes:
+    """Multi-page PDF. `extra_stream` is appended to the last page's content."""
+    page_count = len(page_lines)
+    # objects: 1 catalog, 2 pages, then each page, then each content stream, then font
+    # Built after the streams are known so lengths are correct.
+    streams = []
+    for index, lines in enumerate(page_lines):
+        commands = ["BT", "/F1 12 Tf", "72 700 Td"]
+        for line_index, line in enumerate(lines):
+            if line_index:
+                commands.append("0 -16 Td")
+            escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            commands.append(f"({escaped}) Tj")
+        commands.append("ET")
+        stream = ("\n".join(commands) + "\n").encode("latin-1")
+        if index == page_count - 1 and extra_stream:
+            stream += extra_stream
+        streams.append(stream)
+
+    font_id = 3 + page_count * 2
+    kids = " ".join(f"{3 + i} 0 R" for i in range(page_count))
+    objects: list[bytes] = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>".encode("ascii"),
     ]
+    for index, _stream in enumerate(streams):
+        contents_id = 3 + page_count + index
+        objects.append(
+            (
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Contents {contents_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>"
+            ).encode("ascii")
+        )
+    for stream in streams:
+        objects.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"endstream")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
     chunks = [b"%PDF-1.4\n"]
     offsets = [0]
     for number, body in enumerate(objects, start=1):
@@ -60,10 +85,16 @@ class Spy(io.BytesIO):
     def __init__(self, data: bytes) -> None:
         super().__init__(data)
         self.sizes: list[int] = []
+        self.payload = bytearray()
+        self.ranges: list[tuple[int, int]] = []
 
     def read(self, size: int = -1) -> bytes:
         self.sizes.append(-1 if size is None or size < 0 else size)
-        return super().read(size)
+        start = self.tell()
+        chunk = super().read(size)
+        self.ranges.append((start, len(chunk)))
+        self.payload.extend(chunk)
+        return chunk
 
 
 class MappingTests(unittest.TestCase):
@@ -159,7 +190,7 @@ class MappingTests(unittest.TestCase):
             pdf_path.write_bytes(classic_pdf(["ARTIST: Ada", "TITLE: Demo"]))
             out = folder / "out"
             completed = subprocess.run(
-                [sys.executable, str(ROOT / "extract.py"), str(pdf_path), str(out)],
+                [sys.executable, str(ROOT / "extract.py"), str(out), str(pdf_path)],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -169,8 +200,93 @@ class MappingTests(unittest.TestCase):
             payload = json.loads((out / "mls-application-export.json").read_text(encoding="utf-8"))
             self.assertIn("## Mapping note", markdown)
             self.assertEqual(payload["rows"][0]["fields"]["ARTIST"]["value"], "Ada")
+            self.assertEqual(payload["rows"][0]["source_pdf"], str(pdf_path))
+            self.assertEqual(len(payload["packets"]), 1)
             self.assertGreater((out / "mls-application-export.md").stat().st_size, 0)
             self.assertGreater((out / "mls-application-export.json").stat().st_size, 0)
+
+    def test_two_pdfs_stay_separate_rows(self) -> None:
+        first = map_document(
+            {"path": "one.pdf", "pages": 1, "pages_read": 1, "title": "one", "fields": {"ARTIST": "Ada", "TITLE": "One"}}
+        )
+        second = map_document(
+            {
+                "path": "two.pdf",
+                "pages": 4,
+                "pages_read": 2,
+                "title": "two",
+                "fields": {"ARTIST": "Bea", "TITLE": "Two", "TRACK TITLES 1": "1. Only Bea"},
+            }
+        )
+        document = combine_packets([first, second])
+        self.assertEqual(len(document["packets"]), 2)
+        self.assertEqual(document["rows"][0]["source_pdf"], "one.pdf")
+        self.assertEqual(document["rows"][0]["fields"]["ARTIST"]["value"], "Ada")
+        self.assertNotIn("Bea", document["rows"][0]["fields"]["COMMENTS"]["value"])
+        self.assertNotIn("Bea", document["rows"][0]["fields"]["TITLE"]["value"])
+        bea_rows = [row for row in document["rows"] if row["source_pdf"] == "two.pdf"]
+        self.assertEqual(bea_rows[0]["fields"]["ARTIST"]["value"], "Bea")
+        self.assertEqual(bea_rows[0]["tape_rec_flag"], "T")
+        self.assertEqual(bea_rows[1]["fields"]["TITLE"]["value"], "Only Bea")
+        self.assertEqual(bea_rows[1]["fields"]["ARTIST"]["value"], "Bea")
+        self.assertNotEqual(bea_rows[0]["fields"]["TITLE"]["value"], "One")
+        markdown = to_markdown(document)
+        self.assertEqual(sum(1 for line in markdown.splitlines() if line.startswith("## Packet ")), 2)
+        self.assertIn("one.pdf", markdown)
+        self.assertIn("two.pdf", markdown)
+
+    def test_directory_and_file_make_one_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            packet_dir = folder / "packets"
+            packet_dir.mkdir()
+            (packet_dir / "b.pdf").write_bytes(classic_pdf(["ARTIST: Bea", "TITLE: Second"]))
+            (packet_dir / "a.pdf").write_bytes(classic_pdf(["ARTIST: Ada", "TITLE: First"]))
+            extra = folder / "c.pdf"
+            extra.write_bytes(classic_pdf(["ARTIST: Cy", "TITLE: Third"]))
+            out = folder / "out"
+            completed = subprocess.run(
+                [sys.executable, str(ROOT / "extract.py"), str(out), str(packet_dir), str(extra)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads((out / "mls-application-export.json").read_text(encoding="utf-8"))
+            names = [Path(packet["source"]["path"]).name for packet in payload["packets"]]
+            self.assertEqual(names, ["a.pdf", "b.pdf", "c.pdf"])
+            artists = [
+                next(row["fields"]["ARTIST"]["value"] for row in payload["rows"] if row["source_pdf"].endswith(name) and row["tape_rec_flag"] == "T")
+                for name in names
+            ]
+            self.assertEqual(artists, ["Ada", "Bea", "Cy"])
+            self.assertEqual(len(list(out.glob("mls-application-export.*"))), 2)
+
+    def test_later_pages_are_not_opened(self) -> None:
+        secret = b"PAGE3SECRET"
+        payload = b"\n% " + secret + (b"Z" * 80_000) + b"\n"
+        data = multipage_pdf(
+            [
+                ["ARTIST: Ada", "TITLE: Kept"],
+                ["LABEL: Page Two"],
+                ["ARTIST: ShouldNotAppear", "TITLE: Page Three"],
+            ],
+            extra_stream=payload,
+        )
+        spy = Spy(data)
+        found = read_stream(spy)
+        self.assertEqual(found["pages"], 3)
+        self.assertEqual(found["pages_read"], 2)
+        self.assertEqual(found["fields"].get("ARTIST"), "Ada")
+        self.assertEqual(found["fields"].get("LABEL"), "Page Two")
+        self.assertNotIn("ShouldNotAppear", " ".join(found["fields"].values()))
+        self.assertNotIn(secret, bytes(spy.payload))
+        secret_at = data.find(secret)
+        self.assertGreaterEqual(secret_at, 0)
+        self.assertFalse(any(start <= secret_at < start + length for start, length in spy.ranges))
+        covered = len({index for start, length in spy.ranges for index in range(start, start + length)})
+        self.assertLess(covered, len(data) - 60_000)
+        self.assertNotIn(-1, spy.sizes)
 
     def test_package_does_not_import_network_libraries(self) -> None:
         for path in (ROOT / "mls_pdf").glob("*.py"):

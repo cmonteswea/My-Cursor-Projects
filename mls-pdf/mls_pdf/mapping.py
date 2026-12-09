@@ -220,7 +220,14 @@ def map_document(extracted: dict) -> dict:
             "T",
             "row role for the archive asset; the PDF does not print the letter T",
         )
-    rows.append({"tape_rec_flag": tape["TAPE_REC_FLAG"]["value"], "fields": tape})
+    source_pdf = str(extracted.get("path") or "")
+    rows.append(
+        {
+            "source_pdf": source_pdf,
+            "tape_rec_flag": tape["TAPE_REC_FLAG"]["value"],
+            "fields": tape,
+        }
+    )
 
     for number, title in tracks:
         row = _blank_row()
@@ -232,7 +239,7 @@ def map_document(extracted: dict) -> dict:
             "R",
             "row role for a numbered track title; the PDF does not print the letter R",
         )
-        rows.append({"tape_rec_flag": "R", "fields": row})
+        rows.append({"source_pdf": source_pdf, "tape_rec_flag": "R", "fields": row})
 
     spec = load_spec()
     filled_columns = []
@@ -251,8 +258,9 @@ def map_document(extracted: dict) -> dict:
 
     return {
         "source": {
-            "path": extracted.get("path", ""),
+            "path": source_pdf,
             "pages": extracted.get("pages", 0),
+            "pages_read": extracted.get("pages_read", extracted.get("pages", 0)),
             "title": extracted.get("title", ""),
             "kind": "archive log" if archive else "unrecognized PDF",
             "fields": fields,
@@ -277,4 +285,58 @@ def map_document(extracted: dict) -> dict:
             "cells_filled": cells_filled,
             "cells_missing": cells_missing,
         },
+    }
+
+
+def _counts_for(rows: list[dict]) -> dict:
+    filled_columns = []
+    missing_columns = []
+    cells_filled = 0
+    cells_missing = 0
+    for name in mls_fields():
+        any_filled = False
+        for row in rows:
+            if row["fields"][name]["value"] == MISSING:
+                cells_missing += 1
+            else:
+                cells_filled += 1
+                any_filled = True
+        (filled_columns if any_filled else missing_columns).append(name)
+    return {
+        "columns": len(mls_fields()),
+        "columns_filled": len(filled_columns),
+        "columns_missing": len(missing_columns),
+        "filled_columns": filled_columns,
+        "missing_columns": missing_columns,
+        "rows": len(rows),
+        "cells_filled": cells_filled,
+        "cells_missing": cells_missing,
+    }
+
+
+def combine_packets(packets: list[dict]) -> dict:
+    """One export. Each packet keeps its own rows; fields are not merged."""
+    if not packets:
+        raise ValueError("No PDF packets to export.")
+    rows: list[dict] = []
+    summaries = []
+    for packet in packets:
+        start = len(rows) + 1
+        packet_rows = packet["rows"]
+        rows.extend(packet_rows)
+        summaries.append(
+            {
+                "source": packet["source"],
+                "uncertain": packet["uncertain"],
+                "counts": packet["counts"],
+                "first_row": start,
+                "row_count": len(packet_rows),
+            }
+        )
+    spec = packets[0]["mls"]
+    return {
+        "packets": summaries,
+        "rows": rows,
+        "mls": spec,
+        "counts": _counts_for(rows),
     }

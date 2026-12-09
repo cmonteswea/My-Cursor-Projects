@@ -12,10 +12,13 @@ import os
 import re
 from pathlib import Path
 
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 from pypdf.errors import PdfReadError
+from pypdf.generic import DictionaryObject, IndirectObject
 
 MAX_OBJECT_READ = 32 * 1024 * 1024
+# Archive-log packets only use the first two pages. Later pages are not opened.
+PAGES_TO_SCRAPE = 2
 
 # Printed labels on the archive-log form, longest first so "SOURCE TYPE/FORMAT"
 # wins over a shorter prefix. Text fallback only fills keys the form left empty.
@@ -143,8 +146,127 @@ def _absorb_page(text: str, fields: dict[str, str]) -> None:
         _absorb_line(line, fields)
 
 
+def _resolve(obj):
+    if obj is None:
+        return None
+    if hasattr(obj, "get_object"):
+        try:
+            return obj.get_object()
+        except Exception:
+            return None
+    return obj
+
+
+def _declared_page_count(reader: PdfReader) -> int:
+    """Read /Count on the page-tree root. Does not open page objects."""
+    try:
+        pages = _resolve(reader.root_object["/Pages"])
+    except Exception:
+        return 0
+    if not isinstance(pages, DictionaryObject):
+        return 0
+    try:
+        return int(pages.get("/Count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _first_leaf_pages(reader: PdfReader, limit: int) -> list[IndirectObject | DictionaryObject]:
+    """Open only the first `limit` leaf pages, in document order.
+
+    `reader.pages` flattens the whole page tree first. This walk stops once it
+    has enough leaves, so later siblings are never resolved.
+    """
+    try:
+        root = _resolve(reader.root_object["/Pages"])
+    except Exception:
+        return []
+    if not isinstance(root, DictionaryObject):
+        return []
+    found: list[IndirectObject | DictionaryObject] = []
+
+    def walk(node: DictionaryObject) -> None:
+        if len(found) >= limit:
+            return
+        node_type = str(node.get("/Type") or "")
+        if "/Kids" not in node or node_type == "/Page":
+            found.append(node)
+            return
+        kids = _resolve(node["/Kids"])
+        if kids is None:
+            found.append(node)
+            return
+        for kid in kids:
+            if len(found) >= limit:
+                return
+            if isinstance(kid, IndirectObject):
+                child = _resolve(kid)
+                if not isinstance(child, DictionaryObject):
+                    continue
+                child_type = str(child.get("/Type") or "")
+                if "/Kids" not in child or child_type == "/Page":
+                    found.append(kid)
+                    continue
+                walk(child)
+            elif isinstance(kid, DictionaryObject):
+                walk(kid)
+
+    walk(root)
+    return found
+
+
+def _qualified_name(field: DictionaryObject) -> str:
+    """Same parent.child name pypdf uses for AcroForm fields."""
+    if "/TM" in field:
+        return str(field["/TM"])
+    if "/Parent" in field:
+        parent = _resolve(field["/Parent"])
+        parent_name = _qualified_name(parent) if isinstance(parent, DictionaryObject) else ""
+        own = str(field.get("/T") or "")
+        return f"{parent_name}.{own}" if parent_name else own
+    return str(field.get("/T") or "")
+
+
+def _field_value(field: DictionaryObject) -> str | None:
+    cleaned = _as_text(field.get("/V"))
+    if cleaned:
+        return cleaned
+    parent = _resolve(field.get("/Parent")) if "/Parent" in field else None
+    if isinstance(parent, DictionaryObject):
+        return _field_value(parent)
+    return None
+
+
+def _fields_on_page(page: PageObject, fields: dict[str, str]) -> None:
+    if "/Annots" not in page:
+        return
+    annots = _resolve(page["/Annots"])
+    if annots is None:
+        return
+    for annot in annots:
+        obj = _resolve(annot)
+        if not isinstance(obj, DictionaryObject):
+            continue
+        name = _qualified_name(obj)
+        value = _field_value(obj)
+        if name and value and name not in fields:
+            fields[name] = value
+
+
+def _page_object(reader: PdfReader, leaf: IndirectObject | DictionaryObject) -> PageObject:
+    if isinstance(leaf, IndirectObject):
+        return PageObject(reader, leaf)
+    page = PageObject(reader, None)
+    page.update(leaf)
+    return page
+
+
 def read_stream(handle) -> dict:
-    """Read fields from an already-open binary file. Does not read it all at once."""
+    """Read fields from an already-open binary file.
+
+    Only pages 1 and 2 are opened. Later page objects and their content
+    streams are not resolved. There is no OCR.
+    """
     bounded = BoundedBinary(handle)
     try:
         reader = PdfReader(bounded, strict=True)
@@ -157,16 +279,10 @@ def read_stream(handle) -> dict:
         raise PdfLimitError("Encrypted PDFs are not supported.")
 
     fields: dict[str, str] = {}
-    for name, field in (reader.get_fields() or {}).items():
-        if not isinstance(field, dict):
-            continue
-        cleaned = _as_text(field.get("/V"))
-        if cleaned:
-            fields[str(name)] = cleaned
-
-    page_count = 0
-    for page in reader.pages:
-        page_count += 1
+    leaves = _first_leaf_pages(reader, PAGES_TO_SCRAPE)
+    for leaf in leaves:
+        page = _page_object(reader, leaf)
+        _fields_on_page(page, fields)
         text = page.extract_text() or ""
         _absorb_page(text, fields)
         del text
@@ -174,7 +290,15 @@ def read_stream(handle) -> dict:
     title = ""
     if reader.metadata and reader.metadata.title:
         title = str(reader.metadata.title)
-    return {"fields": fields, "pages": page_count, "title": title}
+    declared = _declared_page_count(reader)
+    if declared < len(leaves):
+        declared = len(leaves)
+    return {
+        "fields": fields,
+        "pages": declared,
+        "pages_read": len(leaves),
+        "title": title,
+    }
 
 
 def read_pdf(path: Path) -> dict:

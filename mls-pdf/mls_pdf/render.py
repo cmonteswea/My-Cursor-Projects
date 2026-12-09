@@ -8,16 +8,62 @@ from pathlib import Path
 from mls_pdf.fields import MISSING, mls_fields
 
 
-def mapping_note(document: dict) -> str:
-    source = document["source"]
-    mls = document["mls"]
-    counts = document["counts"]
+def _page_sentence(source: dict) -> str:
+    declared = int(source.get("pages") or 0)
+    read = int(source.get("pages_read") or 0)
+    declared_word = "page" if declared == 1 else "pages"
+    read_word = "page" if read == 1 else "pages"
+    return (
+        f"The PDF declares {declared} {declared_word}. "
+        f"{read} {read_word} were opened (only pages 1 and 2; later pages are not read)."
+    )
+
+
+def _packet_note(summary: dict) -> str:
+    source = summary["source"]
     kind = source["kind"]
     title = source["title"] or "untitled"
-    pages = source["pages"]
-    page_word = "page" if pages == 1 else "pages"
+    path = source.get("path") or summary.get("source_pdf") or ""
     lines = [
-        f"The source PDF is an {kind} ({pages} {page_word}, title `{title}`).",
+        f"Source PDF: `{path}`.",
+        f"This packet is an {kind}, title `{title}`.",
+        _page_sentence(source),
+    ]
+    counts = summary.get("counts") or {}
+    if counts:
+        lines.append(
+            f"This packet has {counts['rows']} row(s): "
+            f"{counts['cells_filled']} cells filled, {counts['cells_missing']} `{MISSING}`."
+        )
+    uncertain = summary.get("uncertain") or []
+    if uncertain:
+        lines.append("Uncertain mappings were not written into the coded column. The source text is in COMMENTS:")
+        for item in uncertain:
+            quoted = "; ".join(f"`{snippet}`" for snippet in item["snippets"])
+            lines.append(f"- {item['mls_field']}: {item['reason']} Source: {quoted}")
+    return "\n\n".join(lines)
+
+
+def mapping_note(document: dict) -> str:
+    packets = document.get("packets")
+    if not packets:
+        packets = [
+            {
+                "source": document["source"],
+                "uncertain": document.get("uncertain") or [],
+                "counts": document.get("counts") or {},
+            }
+        ]
+    mls = document["mls"]
+    counts = document["counts"]
+    packet_word = "packet" if len(packets) == 1 else "packets"
+    lines = [
+        (
+            f"This export has {len(packets)} PDF {packet_word} in one file. "
+            "Each packet keeps its own T asset row and its own track R rows. "
+            "A value from one PDF is not copied onto another PDF."
+        ),
+        "Only pages 1 and 2 of each PDF are opened. Later pages are not read and are not OCR'd.",
         (
             f"The MLS document is a {mls['name']} workbook: {mls['sheet']}, "
             f"columns {mls['column_span']} ({counts['columns']} fields). "
@@ -25,44 +71,69 @@ def mapping_note(document: dict) -> str:
         ),
         mls["provenance"],
         (
-            "A cell is filled only when the PDF states that value. "
+            "A cell is filled only when that PDF states that value. "
             f"Every other cell is `{MISSING}`. "
             "DIGITALLY_ARCHIVED is not inferred from a WAV count. "
-            "FILE_NUMBER is left blank unless the PDF has that label; "
+            "FILE_NUMBER is left blank unless that PDF has that label; "
             "selection numbers and source-file numbers are not file numbers."
         ),
         (
-            f"{counts['columns_filled']} of {counts['columns']} columns have a value on at least one row. "
+            f"Across every packet, {counts['columns_filled']} of {counts['columns']} columns "
+            f"have a value on at least one row. "
             f"{counts['columns_missing']} columns are `{MISSING}` on every row. "
             f"{counts['cells_filled']} cells are filled and {counts['cells_missing']} cells are `{MISSING}` "
             f"across {counts['rows']} row(s)."
         ),
     ]
-    if counts["missing_columns"]:
-        lines.append("Columns with no value: " + ", ".join(counts["missing_columns"]) + ".")
-    if document["uncertain"]:
-        lines.append("Uncertain mappings were not written into the coded column. The source text is in COMMENTS:")
-        for item in document["uncertain"]:
-            quoted = "; ".join(f"`{snippet}`" for snippet in item["snippets"])
-            lines.append(f"- {item['mls_field']}: {item['reason']} Source: {quoted}")
-    else:
-        lines.append("No extra source values were left unused beside a coded column.")
+    if counts.get("missing_columns"):
+        lines.append("Columns with no value in this export: " + ", ".join(counts["missing_columns"]) + ".")
+    for index, summary in enumerate(packets, start=1):
+        lines.append(f"### Packet {index}\n\n{_packet_note(summary)}")
     return "\n\n".join(lines)
+
+
+def _row_heading(index: int, row: dict) -> str:
+    flag = row["tape_rec_flag"]
+    if flag == "R":
+        number = row["fields"]["TRACK_NUMBER"]["value"]
+        role = f"R track {number}"
+    elif flag == "T":
+        role = "T asset"
+    else:
+        role = "row"
+    return f"### Row {index} — {role}"
 
 
 def to_markdown(document: dict) -> str:
     parts = ["# MLS application export", "", "## Mapping note", "", mapping_note(document), ""]
+    packets = document.get("packets")
+    if packets:
+        cursor = 0
+        for packet_index, summary in enumerate(packets, start=1):
+            path = summary["source"].get("path") or ""
+            parts.append(f"## Packet {packet_index}")
+            parts.append("")
+            parts.append(f"Source PDF: `{path}`")
+            parts.append("")
+            for _ in range(summary["row_count"]):
+                cursor += 1
+                row = document["rows"][cursor - 1]
+                parts.append(_row_heading(cursor, row))
+                parts.append("")
+                parts.append(f"- **source PDF:** `{row.get('source_pdf') or path}`")
+                for name in mls_fields():
+                    cell = row["fields"][name]
+                    parts.append(f"- **{name}:** {cell['value']}")
+                    if cell["source"]:
+                        parts.append(f"  - source: {cell['source']}")
+                parts.append("")
+        return "\n".join(parts).rstrip() + "\n"
+
     for index, row in enumerate(document["rows"], start=1):
-        flag = row["tape_rec_flag"]
-        if flag == "R":
-            number = row["fields"]["TRACK_NUMBER"]["value"]
-            heading = f"### Row {index} — R track {number}"
-        elif flag == "T":
-            heading = f"### Row {index} — T asset"
-        else:
-            heading = f"### Row {index}"
-        parts.append(heading)
+        parts.append(_row_heading(index, row))
         parts.append("")
+        if row.get("source_pdf"):
+            parts.append(f"- **source PDF:** `{row['source_pdf']}`")
         for name in mls_fields():
             cell = row["fields"][name]
             parts.append(f"- **{name}:** {cell['value']}")
